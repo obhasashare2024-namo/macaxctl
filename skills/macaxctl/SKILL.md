@@ -87,7 +87,7 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 ## 三、與 `webllm-farm` 的介面契約與對齊規範
 
 `webllm-farm` 透過以下入口引用本獨立技能，升級或重編時**必須保持向後相容**：
-- 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（預設優先使用純 Rust 版 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl-rs`，可用 `--swift` 切換 Swift 版；相容舊入口 `farm_reauth_axocr.js` 亦自動轉接至 `macaxctl-rs`）
+- 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（預設優先使用純 Rust 版 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl-rs`，可用 `--swift` 切換 Swift 版）
 - 守護與技能說明：[`farm_slave_guardian.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_slave_guardian.js) 與 [`webllm-farm/SKILL.md`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/SKILL.md)
 - **雙輪對齊策略（已落地於 `farm_reauth_macaxctl.js`）**：
   1. `clickAny` 第一輪強制帶 `--focus never` 嘗試無焦點背景點擊；全部候選失敗後，第二輪改帶 `--focus auto --fallback-ocr` 允許瞬間奪焦並立即歸還原焦點。
