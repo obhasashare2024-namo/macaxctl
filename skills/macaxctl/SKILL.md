@@ -87,9 +87,9 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 ## 三、與 `webllm-farm` 的介面契約與對齊規範
 
 `webllm-farm` 透過以下入口引用本獨立技能，升級或重編時**必須保持向後相容**：
-- 核心救援腳本：[`farm_reauth_axocr.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_axocr.js)（預設讀取 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`）
+- 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（預設讀取 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`）
 - 守護與技能說明：[`farm_slave_guardian.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_slave_guardian.js) 與 [`webllm-farm/SKILL.md`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/SKILL.md)
-- **雙輪對齊策略（已落地於 `farm_reauth_axocr.js`）**：
+- **雙輪對齊策略（已落地於 `farm_reauth_macaxctl.js`）**：
   1. `clickAny` 第一輪強制帶 `--focus never` 嘗試無焦點背景點擊；全部候選失敗後，第二輪改帶 `--focus auto --fallback-ocr` 允許瞬間奪焦並立即歸還原焦點。
   2. `capture --ocr --json --out` 維持 `{ ok, windowId, path, ocr }` 相容欄位（外加 `method: "sck"|"screencapture"`）。
   3. 瀏覽器實例（`Chromium Farm 001..00x`）未傳 `--min-y` 時依視窗上緣自動對齊分頁列過濾（`max(95, winY + 70)`），且以嚴格 Bundle ID／名稱比對取代危險子字串，避免誤判。
