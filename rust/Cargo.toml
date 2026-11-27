@@ -1,0 +1,15 @@
+[package]
+name = "macaxctl"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-dependency Rust implementation of macaxctl (Zero-Focus first + momentary restore-focus fallback macOS UI automation & Vision OCR CLI)"
+license = "MIT"
+
+[[bin]]
+name = "macaxctl-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

@@ -15,7 +15,7 @@
 
 ### 🚀 概要
 
-`macaxctl`（旧称 `mac-axocr`）は、リモート LLM やサードパーティ依存関係、あるいは macOS のマイナーアップデートで壊れやすい非公開 SkyLight SPI を一切使わずに動作する、単一 Swift CLI 製の macOS デスクトップ・Chromium・Electron UI 自動化ツールです。
+`macaxctl`（旧称 `mac-axocr`）は、単一ファイル **Swift 版（`Sources/macaxctl/main.swift`）** と外部クレート依存ゼロの **純 Rust 版（`rust/src/main.rs` ➔ `macaxctl-rs`）** の2エディションを提供し、リモート LLM やサードパーティ依存関係、あるいは macOS のマイナーアップデートで壊れやすい非公開 SkyLight SPI を一切使わずに動作する macOS デスクトップ・Chromium・Electron UI 自動化ツールです。
 
 デフォルトでは **フォーカスを一切奪わない（Zero-Focus First）** 経路で実行し、Chromium の `AXWebArea` や保護されたフォーム等でバックグラウンド操作が有効に働かない場合のみ、**瞬間的にフォーカスを取得して操作後に即座に元のアプリ・ウィンドウ・カーソルへ復元する（Momentary Restore-Focus Fallback）** デュアルパス構成を採用しています。
 
@@ -56,18 +56,28 @@ flowchart TD
 
 ---
 
-### 🛠️ ビルドとインストール
+### 🛠️ ビルドとインストール（Swift ＋ 純 Rust 両対応）
+
+| エディション | ソースコード | 依存関係 | バイナリサイズ (`x86_64` Release) | バックグラウンド取得 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Swift 版 (`macaxctl`)** | `Sources/macaxctl/main.swift` | macOS 標準フレームワークのみ (`swiftc -O`) | `418 KB` | `ScreenCaptureKit` (`SCScreenshotManager`) ➔ `screencapture -l` + `Vision` |
+| **Rust 版 (`macaxctl-rs`)** | `rust/src/main.rs` | 外部クレート 0 (`std` + macOS フレームワーク FFI) | `523 KB` (`opt-level=3, lto=true, strip=true`) | `screencapture -l` + インプロセス `VNRecognizeTextRequest` |
 
 ```bash
 git clone https://github.com/obhasashare2024-namo/macaxctl.git
 cd macaxctl
+# cargo が存在する場合は Swift / Rust 両方をビルド・インストール
 ./scripts/build.sh
 ./scripts/install.sh
 ```
 
-Swift Package Manager を使用する場合：
+個別にビルドする場合：
 ```bash
+# Swift Package Manager
 swift build -c release
+
+# 純 Rust 版（外部クレート依存なし）
+cargo build --release --manifest-path rust/Cargo.toml
 ```
 
 ---
@@ -113,6 +123,8 @@ macaxctl paste --app "TextEdit" --text "macaxctl テスト完了" --restore-clip
 ```text
 5b04717554a09e1d4f3dc32b51315457160a7bc70f9983f52c7f35a2c1549b0b  macaxctl-v1.0.0-macos-x86_64
 da9a369541c11095a5a283dca46ebada01aaa60ebedd671be53d4c84e7b03efc  macaxctl-v1.0.0-macos-x86_64.tar.gz
+293a1da3d7ab8754d2bf04f992418527c13e6e346dd1878bce89732279f6d245  macaxctl-rs-v1.0.0-macos-x86_64
+9c8147090195244361463f0067a427db41d014164b061afa08e5f2c238391a74  macaxctl-rs-v1.0.0-macos-x86_64.tar.gz
 ```
 
 詳細は [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt) を参照してください。

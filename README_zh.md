@@ -15,7 +15,7 @@
 
 ### 🚀 專案定位與設計理念
 
-`macaxctl`（前身為 `mac-axocr`）是一款專為 AI Agent 與本機自動化腳本打造的原生 Swift CLI 工具，**零遠端 LLM 呼叫**、**零第三方編譯依賴**，且**不使用會隨 macOS 小改版斷裂的 SkyLight 私有 SPI**。
+`macaxctl`（前身為 `mac-axocr`）同時提供 **單檔原生 Swift（`Sources/macaxctl/main.swift`）** 與 **零外部 Crate 純 Rust（`rust/src/main.rs` ➔ `macaxctl-rs`）** 雙版本實作，專為 AI Agent 與本機自動化腳本打造，**零遠端 LLM 呼叫**、**零第三方編譯依賴**，且**不使用會隨 macOS 小改版斷裂的 SkyLight 私有 SPI**。
 
 針對 macOS 上傳統 UI 自動化「不是一直搶滑鼠焦點打斷人類工作，就是背景 `AXPress` 在 Chromium / Electron 假成功」的痛點，`macaxctl` 實作了一套 **預設不奪焦（Zero-Focus First）➔ 狀態不變才瞬間奪焦並立刻歸還（Momentary Restore-Focus Fallback）** 的雙軌引擎：
 
@@ -57,25 +57,34 @@ flowchart TD
 
 ---
 
-### 🛠️ 編譯與安裝
+### 🛠️ 編譯與安裝（Swift ＋ 純 Rust 雙版本）
+
+| 版本 | 原始碼 | 依賴 | 產物大小（`x86_64` Release） | 背景截圖與 OCR |
+| :--- | :--- | :--- | :--- | :--- |
+| **Swift 版（`macaxctl`）** | `Sources/macaxctl/main.swift` | 僅 macOS 系統框架（`swiftc -O`） | `418 KB` | `ScreenCaptureKit`（`SCScreenshotManager`）➔ `screencapture -l` 備援 ＋ 進程內 Apple Vision |
+| **Rust 版（`macaxctl-rs`）** | `rust/src/main.rs` | 零外部 Crate（`std` ＋ macOS 系統框架 FFI） | `523 KB`（`opt-level=3, lto=true, strip=true`） | `screencapture -l` ＋ 進程內 `VNRecognizeTextRequest` |
 
 #### 環境需求
-- macOS 14.0+（實機驗證於 **Intel x86_64 macOS 15.7.3 Sequoia**，Swift 6.2.3）
-- Xcode Command Line Tools（`swiftc`）
+- macOS 14.0+（實機驗證於 **Intel x86_64 macOS 15.7.3 Sequoia**，Swift 6.2.3 & Rust `1.98.1`）
+- Xcode Command Line Tools（`swiftc`），若要編譯純 Rust 版另需 `cargo` / `rustc`
 - 呼叫端終端機或執行器需具備系統「輔助使用」與「螢幕錄製」權限
 
-#### 一鍵編譯安裝（`swiftc -O` 零依賴單檔產出）
+#### 一鍵編譯安裝（偵測到 `cargo` 時自動同時編譯安裝 Swift ＋ Rust 雙二進制）
 ```bash
 git clone https://github.com/obhasashare2024-namo/macaxctl.git
 cd macaxctl
 ./scripts/build.sh
-# 安裝至 ~/.local/bin/macaxctl
+# 安裝至 ~/.local/bin/macaxctl（與 ~/.local/bin/macaxctl-rs）
 ./scripts/install.sh
 ```
 
-或使用 Swift Package Manager：
+或個別建置：
 ```bash
+# Swift Package Manager
 swift build -c release
+
+# 純 Rust 零依賴版
+cargo build --release --manifest-path rust/Cargo.toml
 ```
 
 ---
@@ -121,10 +130,10 @@ macaxctl wait --app "Muse" --disappear "停止" --auto-press "一律允許,允�
 
 ### 📊 Intel `x86_64` macOS 15.7.3 實機驗證記錄
 
-以 `Orca`（`PID 26854`）作為前景錨定視窗，於實機完成雙軌整合驗收：
-- **Chromium（`Chromium Farm 001`）**：`capture --ocr --json` 在被遮擋狀態下實測以 `"method": "sck"` 背景抓圖與識字成功，前景 `Orca` 全程未切焦；`--focus never` 對瀏覽器 OCR 點擊正確攔截回 `Exit 4`。
-- **原生 AppKit（`TextEdit`）**：`menu "檔案>新增"`（`axmenu_nofocus`）、`menu "檔案>關閉"`、`click "刪除"`（`axpress` + `verified: "true"`）與 `key --key q --cmd`（`postToPid`）全程 `focusRestored: false` 零奪焦通過；`paste`（`paste_restore`）與顯式 `--mode cgevent`（`cgevent_restore`）完成操作後立即將焦點歸還 `Orca` 並完整還原原剪貼簿。
-- **混合框架（`Muse`）**：驗證 `tree --scope all` 跨視窗掃描、側欄按鈕背景 `AXPress` 與 `wait --appear` 狀態等候通過。
+**Swift 版 `macaxctl`** 與 **純 Rust 版 `macaxctl-rs`** 均已完成真實桌面與瀏覽器實測驗收：
+- **Chromium（`Chromium Farm 001`）**：Swift 版在被遮擋狀態下實測以 `"method": "sck"` 背景抓圖與識字成功，前景 `Orca`（`PID 26854`）全程未切焦；Rust 版實測 `capture --ocr --boxes` 取得進程內 Vision 座標框，兩者 `tree` 均精確掃出同數 `8` 個網頁按鈕/連結元素，且 `--focus never` 對瀏覽器 OCR 點擊皆正確攔截回 `Exit 4`。
+- **原生 AppKit（`TextEdit`）**：Swift 與 Rust 雙版皆實測通過零奪焦 `menu "檔案>新增"`／`"檔案>關閉"`（`axmenu_nofocus`）、`click "刪除"`（`axpress` + `verified: "true"`, `focusRestored: false`）與 `key --key q --cmd`（`postToPid`）；`paste`（`paste_restore`, `focusRestored: true`，完整保住原本多型別剪貼簿內容）與顯式 `--mode cgevent`（`cgevent_restore`, `focusRestored: true`）操作後均立即歸還原前景 App 焦點。
+- **混合框架（`Muse`）**：Swift 版驗證 `tree --scope all` 跨視窗掃描、側欄按鈕背景 `AXPress` 與 `wait --appear` 狀態等候通過。
 
 ---
 
@@ -133,6 +142,8 @@ macaxctl wait --app "Muse" --disappear "停止" --auto-press "一律允許,允�
 ```text
 5b04717554a09e1d4f3dc32b51315457160a7bc70f9983f52c7f35a2c1549b0b  macaxctl-v1.0.0-macos-x86_64
 da9a369541c11095a5a283dca46ebada01aaa60ebedd671be53d4c84e7b03efc  macaxctl-v1.0.0-macos-x86_64.tar.gz
+293a1da3d7ab8754d2bf04f992418527c13e6e346dd1878bce89732279f6d245  macaxctl-rs-v1.0.0-macos-x86_64
+9c8147090195244361463f0067a427db41d014164b061afa08e5f2c238391a74  macaxctl-rs-v1.0.0-macos-x86_64.tar.gz
 ```
 
 完整校驗清單位於 [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt)。

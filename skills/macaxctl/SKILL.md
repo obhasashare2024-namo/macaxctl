@@ -28,9 +28,10 @@ description: macOS Intel x86_64 原生「零遠端 LLM」Zero-Focus 優先 + 瞬
 
 ---
 
-## 二、隨附原生 CLI 工具：`scripts/macaxctl`
+## 二、隨附原生 CLI 工具：`scripts/macaxctl` & `scripts/macaxctl-rs`
 
-實體路徑：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，由 [`macaxctl.swift`](file:///Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl.swift) 以 `swiftc -O` 編譯為單檔 `Mach-O 64-bit executable x86_64`）。
+- **Swift 版（預設）**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，由 [`macaxctl.swift`](file:///Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl.swift) 以 `swiftc -O` 編譯為單檔 `Mach-O 64-bit executable x86_64`）。
+- **純 Rust 零依賴版（`macaxctl-rs`）**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl-rs`（已同步連結至 `~/.local/bin/macaxctl-rs`，零第三方 crate，由 `rust/src/main.rs` 透過系統框架 FFI 編譯為 523 KB `Mach-O 64-bit executable x86_64`，與 Swift 版共享相同 CLI 旗標、退出碼與 L0/L1/L2 雙軌語義）。
 
 ### 常用指令速查
 

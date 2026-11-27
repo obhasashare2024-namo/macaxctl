@@ -13,7 +13,7 @@
 
 ## Overview
 
-`macaxctl` (evolved from `mac-axocr`) is a standalone, single-file Swift CLI tool for deterministic macOS desktop, Electron, Catalyst, and Chromium UI automation with **zero remote LLM calls**, **zero third-party runtime dependencies**, and **no private SkyLight SPIs**.
+`macaxctl` (evolved from `mac-axocr`) provides **two zero-dependency native implementations** — single-file **Swift (`Sources/macaxctl/main.swift`)** and zero-crate **Rust (`rust/src/main.rs` -> `macaxctl-rs`)** — for deterministic macOS desktop, Electron, Catalyst, and Chromium UI automation with **zero remote LLM calls**, **zero third-party runtime/crate dependencies**, and **no private SkyLight SPIs**.
 
 Unlike pure pixel-clicking wrappers or heavy MCP agent frameworks, `macaxctl` implements a **Zero-Focus First** execution ladder with an automatic **Momentary Focus-Steal + Immediate Restore Fallback**:
 
@@ -55,23 +55,34 @@ flowchart TD
 
 ## Build & Install
 
+Both **Swift** (`macaxctl`) and **zero-crate Rust** (`macaxctl-rs`) editions live in this repository with parity across all 8 subcommands, exit codes, and safety invariants.
+
+| Edition | Source | Dependencies | Binary Size (`x86_64` Release) | Background Capture |
+| :--- | :--- | :--- | :--- | :--- |
+| **Swift** (`macaxctl`) | `Sources/macaxctl/main.swift` | macOS system frameworks only (`swiftc -O`) | `418 KB` | `ScreenCaptureKit` (`SCScreenshotManager`) -> `screencapture -l` fallback |
+| **Rust** (`macaxctl-rs`) | `rust/src/main.rs` | Zero external crates (`std` + macOS system frameworks FFI) | `523 KB` (`opt-level=3, lto=true, strip=true`) | `screencapture -l <windowId>` + in-process `VNRecognizeTextRequest` |
+
 ### Requirements
-- macOS 14.0+ (verified on **Intel x86_64 macOS 15.7.3 Sequoia**, Apple Swift 6.2.3)
-- Xcode Command Line Tools (`swiftc`)
+- macOS 14.0+ (verified on **Intel x86_64 macOS 15.7.3 Sequoia**, Apple Swift 6.2.3 & Rust `1.98.1`)
+- Xcode Command Line Tools (`swiftc`), and optionally Rust (`cargo` / `rustc`) for `macaxctl-rs`
 - Accessibility (`AXIsProcessTrusted`) and Screen Recording permissions granted to the invoking terminal/runner
 
-### Quick Build (`swiftc -O`, Recommended Zero-Dependency Single Binary)
+### Quick Build (Builds Swift + Rust automatically when `cargo` is present)
 ```bash
 git clone https://github.com/obhasashare2024-namo/macaxctl.git
 cd macaxctl
 ./scripts/build.sh
-# Install to ~/.local/bin/macaxctl
+# Install to ~/.local/bin/macaxctl (and ~/.local/bin/macaxctl-rs)
 ./scripts/install.sh
 ```
 
-Or via Swift Package Manager:
+Or build individually:
 ```bash
+# Swift via Swift Package Manager
 swift build -c release
+
+# Rust (zero external crates)
+cargo build --release --manifest-path rust/Cargo.toml
 ```
 
 ---
@@ -126,10 +137,12 @@ macaxctl paste --app "TextEdit" --text "Hello macaxctl 雙軌測試" --restore-c
 
 ## Real-Machine Verification (Intel x86_64 macOS 15.7.3)
 
-Tested across multiple application architectures while keeping foreground anchor `Orca` (`PID 26854`):
-- **Chromium (`Chromium Farm 001`)**: `capture --ocr --json` succeeded behind foreground windows via `"method": "sck"` (`ScreenCaptureKit`), `Orca` never lost focus; `--focus never` on browser OCR click rejected focus theft cleanly with exit `4`.
-- **Native AppKit (`TextEdit`)**: `menu` (`"method": "axmenu_nofocus"`), `click` modal dismiss (`"method": "axpress", "verified": "true"`), and `key --key q --cmd` (`"method": "postToPid"`) all ran with `focusRestored: false`; `paste` (`"method": "paste_restore"`) and explicit `--mode cgevent` (`"method": "cgevent_restore"`) restored both `Orca` foreground focus (`focusRestored: true`) and full multi-type clipboard contents.
-- **Hybrid Catalyst / Electron (`Muse`)**: `tree --scope all`, `click` sidebar `AXButton` via `AXPress`, and `wait --appear` verified cleanly.
+Both **Swift `macaxctl`** and **Rust `macaxctl-rs`** were verified on real desktop/browser applications:
+- **Chromium (`Chromium Farm 001`)**:
+  - Swift `capture --ocr --json` succeeded behind foreground windows via `"method": "sck"` (`ScreenCaptureKit`), keeping `Orca` (`PID 26854`) focused; Rust `capture --ocr --boxes --json` succeeded via `"method": "screencapture"` with in-process `VNRecognizeTextRequest` bounding boxes; both returned identical `8`-item Chromium `AXButton`/`AXLink` trees and rejected `--focus never` browser OCR click cleanly with exit `4`.
+- **Native AppKit (`TextEdit`)**:
+  - Swift & Rust both passed zero-focus L0 `menu "檔案>新增"` / `"檔案>關閉"` (`"method": "axmenu_nofocus"`), L0 `click "刪除"` (`"method": "axpress", "verified": "true"`, `focusRestored: false`), and L1 `key --key q --cmd` (`"method": "postToPid"`); both passed L2 `paste --restore-clipboard` (`"method": "paste_restore"`, `focusRestored: true`, multi-type `pbpaste` intact) and explicit `--mode cgevent` (`"method": "cgevent_restore"`, `focusRestored: true`) restoring foreground focus immediately.
+- **Hybrid Catalyst / Electron (`Muse`)**: Swift `tree --scope all`, `click` sidebar `AXButton` via `AXPress`, and `wait --appear` verified cleanly.
 
 ---
 
@@ -138,6 +151,8 @@ Tested across multiple application architectures while keeping foreground anchor
 ```text
 5b04717554a09e1d4f3dc32b51315457160a7bc70f9983f52c7f35a2c1549b0b  macaxctl-v1.0.0-macos-x86_64
 da9a369541c11095a5a283dca46ebada01aaa60ebedd671be53d4c84e7b03efc  macaxctl-v1.0.0-macos-x86_64.tar.gz
+293a1da3d7ab8754d2bf04f992418527c13e6e346dd1878bce89732279f6d245  macaxctl-rs-v1.0.0-macos-x86_64
+9c8147090195244361463f0067a427db41d014164b061afa08e5f2c238391a74  macaxctl-rs-v1.0.0-macos-x86_64.tar.gz
 ```
 
 See [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt).

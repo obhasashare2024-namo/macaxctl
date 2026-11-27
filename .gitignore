@@ -1,5 +1,6 @@
 .build/
 build/
+rust/target/
 .DS_Store
 ._*
 *.png
