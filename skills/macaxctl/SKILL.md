@@ -28,10 +28,9 @@ description: macOS Intel x86_64 原生「零遠端 LLM」Zero-Focus 優先 + 瞬
 
 ---
 
-## 二、隨附原生 CLI 工具：`scripts/macaxctl` & `scripts/macaxctl-rs`
+## 二、隨附原生 CLI 工具：`scripts/macaxctl`（純 Rust 唯一本機版）
 
-- **Swift 版（預設）**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，由 [`macaxctl.swift`](file:///Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl.swift) 以 `swiftc -O` 編譯為單檔 `Mach-O 64-bit executable x86_64`）。
-- **純 Rust 零依賴版（`macaxctl-rs`）**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl-rs`（已同步連結至 `~/.local/bin/macaxctl-rs`，零第三方 crate，由 `rust/src/main.rs` 透過系統框架 FFI 編譯為 523 KB `Mach-O 64-bit executable x86_64`，與 Swift 版共享相同 CLI 旗標、退出碼與 L0/L1/L2 雙軌語義）。
+- **唯一本機二進制**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，零第三方 crate，由純 Rust `rust/src/main.rs` 透過系統框架 FFI 編譯為單檔 `Mach-O 64-bit executable x86_64`，支援 `doctor`、`--nx/--ny`、三態安全門禁、`--intent`/`--audit-log` 與 `postState` 回執）。
 
 ### 常用指令速查
 
@@ -87,7 +86,7 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 ## 三、與 `webllm-farm` 的介面契約與對齊規範
 
 `webllm-farm` 透過以下入口引用本獨立技能，升級或重編時**必須保持向後相容**：
-- 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（預設優先使用純 Rust 版 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl-rs`，可用 `--swift` 切換 Swift 版）
+- 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（呼叫 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`）
 - 守護與技能說明：[`farm_slave_guardian.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_slave_guardian.js) 與 [`webllm-farm/SKILL.md`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/SKILL.md)
 - **雙輪對齊策略（已落地於 `farm_reauth_macaxctl.js`）**：
   1. `clickAny` 第一輪強制帶 `--focus never` 嘗試無焦點背景點擊；全部候選失敗後，第二輪改帶 `--focus auto --fallback-ocr` 允許瞬間奪焦並立即歸還原焦點。
