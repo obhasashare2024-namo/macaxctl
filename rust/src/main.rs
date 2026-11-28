@@ -135,6 +135,7 @@ extern "C" {
 
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
     fn CGMainDisplayID() -> u32;
+    fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGPreflightScreenCaptureAccess() -> Boolean;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
@@ -177,6 +178,8 @@ enum ExitCode {
     LockTimeout = 11,
     UserActive = 12,
     Uncertain = 13,
+    PolicyBlocked = 14,
+    ConfirmationRequired = 15,
 }
 
 // MARK: - Objective-C & CoreFoundation Helpers
@@ -1607,17 +1610,204 @@ fn select_match<'a, T>(items: &'a [T], args: &[String]) -> Option<&'a T> {
     items.first()
 }
 
+struct PolicyConfig {
+    read_only: bool,
+    deny_actions: HashSet<String>,
+    allow_bundles: HashSet<String>,
+    deny_bundles: HashSet<String>,
+    safety_guard: bool,
+    safety_ack: Option<String>,
+    intent: Option<String>,
+    audit_log: Option<String>,
+}
+
+fn parse_policy_config(args: &[String]) -> PolicyConfig {
+    let mut deny_actions: HashSet<String> = HashSet::new();
+    if let Some(v) = flag_val(args, "--deny-actions") {
+        for item in v.split(',') {
+            let t = item.trim().to_lowercase();
+            if !t.is_empty() { deny_actions.insert(t); }
+        }
+    }
+    let mut allow_bundles: HashSet<String> = HashSet::new();
+    if let Some(v) = flag_val(args, "--allow-bundle") {
+        for item in v.split(',') {
+            let t = item.trim().to_lowercase();
+            if !t.is_empty() { allow_bundles.insert(t); }
+        }
+    }
+    let mut deny_bundles: HashSet<String> = [
+        "com.apple.keychainaccess",
+        "com.apple.securityagent",
+        "com.1password.",
+        "com.bitwarden.",
+        "com.agilebits.",
+    ].iter().map(|s| s.to_string()).collect();
+    if let Some(v) = flag_val(args, "--deny-bundle") {
+        for item in v.split(',') {
+            let t = item.trim().to_lowercase();
+            if !t.is_empty() { deny_bundles.insert(t); }
+        }
+    }
+    let safety_guard = has_flag(args, "--safety-guard")
+        || env::var("MACAXCTL_SAFETY_GUARD").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let audit_log = flag_val(args, "--audit-log")
+        .map(|s| s.to_string())
+        .or_else(|| env::var("MACAXCTL_AUDIT_LOG").ok().filter(|s| !s.is_empty()));
+
+    PolicyConfig {
+        read_only: has_flag(args, "--read-only"),
+        deny_actions,
+        allow_bundles,
+        deny_bundles,
+        safety_guard,
+        safety_ack: flag_val(args, "--safety-ack").map(|s| s.to_string()),
+        intent: flag_val(args, "--intent").map(|s| s.to_string()),
+        audit_log,
+    }
+}
+
+fn append_audit_log(
+    cfg: &PolicyConfig,
+    cmd: &str,
+    app_name: Option<&str>,
+    method: &str,
+    focus_restored: bool,
+    safety_decision: &str,
+    exit_code: i32,
+) {
+    let Some(ref path) = cfg.audit_log else { return; };
+    use std::io::Write;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let line = format!(
+        "{{\"ts\":{},\"cmd\":{},\"app\":{},\"intent\":{},\"method\":{},\"focusRestored\":{},\"safetyDecision\":{},\"exitCode\":{}}}\n",
+        ts,
+        json_escape(cmd),
+        json_escape(app_name.unwrap_or("")),
+        json_escape(cfg.intent.as_deref().unwrap_or("")),
+        json_escape(method),
+        focus_restored,
+        json_escape(safety_decision),
+        exit_code
+    );
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn enforce_capability_and_bundle(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyConfig) {
+    let mutating = matches!(cmd, "click" | "key" | "paste" | "menu");
+    if mutating && (cfg.read_only || cfg.deny_actions.contains(cmd)) {
+        let reason = if cfg.read_only { "read_only_mode" } else { "action_denied_by_policy" };
+        println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":{},\"cmd\":{}}}", json_escape(reason), json_escape(cmd));
+        append_audit_log(cfg, cmd, app.map(|a| a.localized_name.as_str()), "policy_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+        process::exit(ExitCode::PolicyBlocked as i32);
+    }
+    if let Some(a) = app {
+        let bid = a.bundle_id.to_lowercase();
+        let allowed = cfg.allow_bundles.iter().any(|p| bid == *p || bid.starts_with(p));
+        if !allowed && cfg.deny_bundles.iter().any(|p| bid == *p || bid.starts_with(p)) {
+            println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"sensitive_bundle_blocked\",\"bundleId\":{}}}", json_escape(&a.bundle_id));
+            append_audit_log(cfg, cmd, Some(&a.localized_name), "bundle_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+            process::exit(ExitCode::PolicyBlocked as i32);
+        }
+    }
+}
+
+fn compute_ack_token(cmd: &str, app_name: &str, role: &str, title: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cmd.hash(&mut h);
+    app_name.hash(&mut h);
+    role.hash(&mut h);
+    title.hash(&mut h);
+    format!("ack_{:016x}", h.finish())
+}
+
+fn is_destructive_label(label: &str) -> bool {
+    let low = label.to_lowercase();
+    let kws = [
+        "delete", "erase", "remove", "reset", "purchase", "buy", "pay", "submit", "send",
+        "刪除", "永久刪除", "清除", "重設", "購買", "付款", "傳送", "送出",
+    ];
+    kws.iter().any(|k| low.contains(k))
+}
+
+fn check_element_safety(cmd: &str, app_name: &str, role: &str, title: &str, desc: &str, cfg: &PolicyConfig) {
+    let label = if !title.is_empty() { title } else { desc };
+    let is_secure = role == "AXSecureTextField";
+    let need_confirm = is_secure || (cfg.safety_guard && is_destructive_label(label));
+    if !need_confirm {
+        return;
+    }
+    let expected = compute_ack_token(cmd, app_name, role, label);
+    if cfg.safety_ack.as_deref() == Some(expected.as_str()) {
+        return;
+    }
+    let reason = if is_secure { "secure_text_field_requires_confirmation" } else { "destructive_action_requires_confirmation" };
+    println!(
+        "{{\"ok\":false,\"safetyDecision\":\"require_confirmation\",\"ackToken\":{},\"reason\":{},\"target\":{{\"role\":{},\"title\":{}}}}}",
+        json_escape(&expected),
+        json_escape(reason),
+        json_escape(role),
+        json_escape(label)
+    );
+    append_audit_log(cfg, cmd, Some(app_name), "require_confirmation", false, "require_confirmation", ExitCode::ConfirmationRequired as i32);
+    process::exit(ExitCode::ConfirmationRequired as i32);
+}
+
+unsafe fn collect_post_state_json(app_name: Option<&str>) -> String {
+    let mut f_name = String::new();
+    let mut f_pid = 0i32;
+    if let Some((pid, app_obj, _)) = frontmost_app() {
+        f_pid = pid;
+        f_name = from_nsstring(msg_id(app_obj, sel("localizedName")));
+    }
+    let modal_detected = if let Some(an) = app_name {
+        list_visible_windows(Some(an), true)
+            .iter()
+            .any(|w| w.layer == 0 && (w.title == "儲存" || w.title == "Save" || w.title.contains("Alert") || w.title.contains("Confirm")))
+    } else {
+        false
+    };
+    format!(
+        "{{\"frontmostApp\":{},\"frontmostPid\":{},\"modalDetected\":{}}}",
+        json_escape(&f_name),
+        f_pid,
+        modal_detected
+    )
+}
+
+unsafe fn list_displays_json() -> Vec<String> {
+    let mut ids = [0u32; 16];
+    let mut cnt = 0u32;
+    if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut cnt) != 0 {
+        return Vec::new();
+    }
+    let main_id = CGMainDisplayID();
+    let mut out = Vec::new();
+    for i in 0..(cnt as usize).min(16) {
+        let r = CGDisplayBounds(ids[i]);
+        out.push(format!(
+            "{{\"id\":{},\"main\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+            ids[i], ids[i] == main_id, r.origin.x as i32, r.origin.y as i32, r.size.width as i32, r.size.height as i32
+        ));
+    }
+    out
+}
+
 fn print_usage() {
     println!(
         "macaxctl-rs — macOS x86 Zero-Focus 優先 + 瞬間奪焦歸還雙軌自動化工具 (Rust 零依賴原生實作)
 用法:
-  macaxctl-rs status [--app <AppName>] [--all-spaces] [--json]
-  macaxctl-rs tree --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--activate] [--json]
-  macaxctl-rs click (--app <AppName> (--title <text> | --ocr-text <text>) [--contains] [--last] [--index <n>] [--role AXButton,AXLink] [--mode auto|ax|cgevent] [--focus auto|never|always] [--no-restore-focus] [--no-auto-fallback] [--force-focus] [--fallback-ocr] [--expect-appear <t>] [--expect-disappear <t>] [--min-y <px>] [--scope window|all|menubar] | --x <x> --y <y> [--app <AppName>] [--no-restore-focus] [--force-focus]) [--json]
-  macaxctl-rs key --app <AppName> --key <r|enter|esc|...> [--cmd] [--shift] [--opt] [--ctrl] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--json]
-  macaxctl-rs paste --app <AppName> (--text <str> | --stdin) [--title <inputTitle> [--contains] [--last] [--role AXTextArea,AXTextField,AXButton] | --x <x> --y <y>] [--submit] [--restore-clipboard] [--concealed] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--json]
-  macaxctl-rs menu --app <AppName> --path \"選單>項目\" [--delimiter \">\"] [--focus auto|never|always] [--no-restore-focus] [--json]
-  macaxctl-rs wait --app <AppName> (--appear <text> | --disappear <text>) [--role AXButton,AXStaticText,AXLink,AXTextField,AXTextArea] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--activate] [--json]
+  macaxctl-rs doctor  [--app <AppName>] [--json]
+  macaxctl-rs status  [--app <AppName>] [--all-spaces] [--json]
+  macaxctl-rs tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--activate] [--json]
+  macaxctl-rs click   (--app <AppName> (--title <text> | --ocr-text <text>) ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --x <x> --y <y> [--app <AppName>]) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
+  macaxctl-rs key     --app <AppName> --key <r|enter|esc|...> [--cmd] [--shift] [--opt] [--ctrl] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--intent <str>] [--json]
+  macaxctl-rs paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus auto|never|always] [--intent <str>] [--json]
+  macaxctl-rs menu    --app <AppName> --path \"選單>項目\" [--delimiter \">\"] [--focus auto|never|always] [--no-restore-focus] [--intent <str>] [--json]
+  macaxctl-rs wait    --app <AppName> (--appear <text> | --disappear <text>) [--role ...] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--activate] [--json]
   macaxctl-rs capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--activate] [--json]"
     );
 }
@@ -1636,9 +1826,50 @@ fn main() {
     let force_focus = has_flag(&args, "--force-focus");
     let no_auto_fallback = has_flag(&args, "--no-auto-fallback");
     let explicit_activate = has_flag(&args, "--activate");
+    let policy = parse_policy_config(&args);
+    enforce_capability_and_bundle(cmd, None, &policy);
 
     unsafe {
         match cmd {
+            "doctor" => {
+                let trusted = AXIsProcessTrusted() != 0;
+                let sc_ok = CGPreflightScreenCaptureAccess() != 0;
+                let displays = list_displays_json();
+                let mut app_diag = String::from("null");
+                if let Some(an) = flag_val(&args, "--app") {
+                    if let Some(app) = find_app(an) {
+                        let ax_app = AXUIElementCreateApplication(app.pid);
+                        enable_web_accessibility(ax_app);
+                        let wins = visible_main_windows(an);
+                        let all_wins = list_visible_windows(Some(an), false);
+                        app_diag = format!(
+                            "{{\"found\":true,\"pid\":{},\"bundleId\":{},\"localizedName\":{},\"visibleMainWindows\":{},\"totalWindows\":{}}}",
+                            app.pid,
+                            json_escape(&app.bundle_id),
+                            json_escape(&app.localized_name),
+                            wins.len(),
+                            all_wins.len()
+                        );
+                        CFRelease(ax_app);
+                        CFRelease(app.obj);
+                    } else {
+                        app_diag = "{\"found\":false}".to_string();
+                    }
+                }
+                if as_json {
+                    println!(
+                        "{{\"ok\":true,\"arch\":{},\"axTrusted\":{},\"screenRecording\":{},\"displays\":[{}],\"app\":{}}}",
+                        json_escape(env::consts::ARCH),
+                        trusted,
+                        sc_ok,
+                        displays.join(","),
+                        app_diag
+                    );
+                } else {
+                    println!("arch={} axTrusted={} screenRecording={} displays={} app={}", env::consts::ARCH, trusted, sc_ok, displays.len(), app_diag);
+                }
+            }
+
             "status" => {
                 let trusted = AXIsProcessTrusted() != 0;
                 let app_filter = flag_val(&args, "--app");
@@ -1706,17 +1937,52 @@ fn main() {
             }
 
             "click" => {
-                if let (Some(xs), Some(ys)) = (flag_val(&args, "--x"), flag_val(&args, "--y")) {
+                let coord_xy: Option<(f64, f64, bool)> = if let (Some(nxs), Some(nys)) = (flag_val(&args, "--nx"), flag_val(&args, "--ny")) {
+                    let (Ok(nx), Ok(ny)) = (nxs.parse::<f64>(), nys.parse::<f64>()) else {
+                        eprintln!("ERROR: 無效的 --nx/--ny 歸一化座標");
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let Some(app_name) = flag_val(&args, "--app") else {
+                        eprintln!("ERROR: --nx/--ny 需要配合 --app <AppName> 綁定視窗矩形");
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let win = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                        list_visible_windows(Some(app_name), false)
+                            .into_iter()
+                            .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                    });
+                    let frame = target_frame(win.as_ref(), win.is_none());
+                    let nx_c = nx.clamp(0.0, 1000.0);
+                    let ny_c = ny.clamp(0.0, 1000.0);
+                    let px = frame.origin.x + (nx_c / 1000.0 * frame.size.width).round();
+                    let py = frame.origin.y + (ny_c / 1000.0 * frame.size.height).round();
+                    Some((px, py, true))
+                } else if let (Some(xs), Some(ys)) = (flag_val(&args, "--x"), flag_val(&args, "--y")) {
                     let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) else {
                         eprintln!("ERROR: 無效的座標");
                         process::exit(ExitCode::Error as i32);
                     };
+                    Some((x, y, false))
+                } else {
+                    None
+                };
+
+                if let Some((x, y, is_norm)) = coord_xy {
                     let fmode = resolve_focus_mode(&args, Some("cgevent"));
+                    let coord_tag = if is_norm { "cgevent_norm" } else { "cgevent" };
+                    if let Some(app_name) = flag_val(&args, "--app") {
+                        if let Some(app) = find_app(app_name) {
+                            enforce_capability_and_bundle(cmd, Some(&app), &policy);
+                            CFRelease(app.obj);
+                        }
+                    }
                     if fmode == FocusMode::Never {
                         if let Some(app_name) = flag_val(&args, "--app") {
                             if let Some(app) = find_app(app_name) {
                                 let ok = post_mouse_to_pid(app.pid, x, y);
-                                println!("{{\"ok\":{},\"method\":\"postToPid\",\"x\":{},\"y\":{},\"focusRestored\":false}}", ok, x, y);
+                                let ps = collect_post_state_json(Some(app_name));
+                                append_audit_log(&policy, cmd, Some(app_name), "postToPid", false, "allowed", if ok { 0 } else { ExitCode::FocusFailed as i32 });
+                                println!("{{\"ok\":{},\"method\":\"postToPid\",\"x\":{},\"y\":{},\"focusRestored\":false,\"postState\":{}}}", ok, x, y, ps);
                                 CFRelease(app.obj);
                                 process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::FocusFailed as i32 });
                             }
@@ -1725,7 +1991,8 @@ fn main() {
                         process::exit(ExitCode::FocusFailed as i32);
                     }
                     let mut restored = false;
-                    if let Some(app_name) = flag_val(&args, "--app") {
+                    let app_name_opt = flag_val(&args, "--app");
+                    if let Some(app_name) = app_name_opt {
                         if let Some(app) = find_app(app_name) {
                             let ax_app = AXUIElementCreateApplication(app.pid);
                             if let Some(code) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
@@ -1746,20 +2013,23 @@ fn main() {
                     } else {
                         click_point(x, y);
                     }
-                    println!("{{\"ok\":true,\"method\":\"cgevent\",\"x\":{},\"y\":{},\"focusRestored\":{}}}", x, y, restored);
+                    let ps = collect_post_state_json(app_name_opt);
+                    append_audit_log(&policy, cmd, app_name_opt, coord_tag, restored, "allowed", 0);
+                    println!("{{\"ok\":true,\"method\":{},\"x\":{},\"y\":{},\"focusRestored\":{},\"postState\":{}}}", json_escape(coord_tag), x, y, restored, ps);
                     process::exit(ExitCode::Ok as i32);
                 }
 
                 let ocr_only = flag_val(&args, "--ocr-text");
                 let title_target = flag_val(&args, "--title").or(ocr_only);
                 let (Some(app_name), Some(target_text)) = (flag_val(&args, "--app"), title_target) else {
-                    eprintln!("ERROR: 需要 (--app + --title/--ocr-text) 或 (--x + --y)");
+                    eprintln!("ERROR: 需要 (--app + --title/--ocr-text) 或 (--nx + --ny) 或 (--x + --y)");
                     process::exit(ExitCode::Error as i32);
                 };
                 let Some(app) = find_app(app_name) else {
                     eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
 
@@ -1796,6 +2066,7 @@ fn main() {
                         .filter(|(_, it)| match_field(it, target_text, contains_match))
                         .collect();
                     if let Some(&&(el, ref item)) = select_match(&matched_refs, &args) {
+                        check_element_safety(cmd, app_name, &item.role, &item.title, &item.desc, &policy);
                         if fmode != FocusMode::Always && click_mode != "cgevent" {
                             let before = capture_signature(ax_app, scope, el);
                             let err = ax_press(el);
@@ -1806,10 +2077,13 @@ fn main() {
                                 );
                                 if changed || disappeared || click_mode == "ax" || item.role == "AXMenuItem" || item.role == "AXMenuBarItem" {
                                     let ver = if changed || disappeared { "true" } else { "ax_accepted" };
+                                    let ps = collect_post_state_json(Some(app_name));
+                                    append_audit_log(&policy, cmd, Some(app_name), "axpress", false, "allowed", 0);
                                     println!(
-                                        "{{\"ok\":true,\"method\":\"axpress\",\"verified\":{},\"focusRestored\":false,\"clicked\":{}}}",
+                                        "{{\"ok\":true,\"method\":\"axpress\",\"verified\":{},\"focusRestored\":false,\"clicked\":{},\"postState\":{}}}",
                                         json_escape(ver),
-                                        item.to_json()
+                                        item.to_json(),
+                                        ps
                                     );
                                     free_ax_matches(found);
                                     CFRelease(ax_app);
@@ -1860,10 +2134,13 @@ fn main() {
                         }
                         click_point(cx, cy);
                         let restored = finish_focus_steal();
+                        let ps = collect_post_state_json(Some(app_name));
+                        append_audit_log(&policy, cmd, Some(app_name), "cgevent_restore", restored, "allowed", 0);
                         println!(
-                            "{{\"ok\":true,\"method\":\"cgevent_restore\",\"verified\":\"hid_sent\",\"focusRestored\":{},\"clicked\":{}}}",
+                            "{{\"ok\":true,\"method\":\"cgevent_restore\",\"verified\":\"hid_sent\",\"focusRestored\":{},\"clicked\":{},\"postState\":{}}}",
                             restored,
-                            item.to_json()
+                            item.to_json(),
+                            ps
                         );
                         free_ax_matches(found);
                         CFRelease(ax_app);
@@ -1874,7 +2151,11 @@ fn main() {
                 }
 
                 if fallback_ocr {
-                    let win = visible_main_windows(app_name).into_iter().next();
+                    let win = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                        list_visible_windows(Some(app_name), false)
+                            .into_iter()
+                            .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                    });
                     let tmp_dir = "/Volumes/disk1/tmp/visual_verify";
                     let _ = fs::create_dir_all(tmp_dir);
                     let tmp_shot = format!("{}/ocr_click_rs_{}.png", tmp_dir, process::id());
@@ -2005,6 +2286,7 @@ fn main() {
                     eprintln!("ERROR: 找不到目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let raw_text = if let Some(t) = flag_val(&args, "--text") {
                     t.to_string()
                 } else if has_flag(&args, "--stdin") {
@@ -2034,7 +2316,8 @@ fn main() {
                             CFRelease(r);
                         }
                         let m: Vec<&(AXUIElementRef, AXItem)> = found.iter().filter(|(_, it)| match_field(it, in_title, contains_match)).collect();
-                        if let Some(&&(el, _)) = select_match(&m, &args) {
+                        if let Some(&&(el, ref it)) = select_match(&m, &args) {
+                            check_element_safety(cmd, app_name, &it.role, &it.title, &it.desc, &policy);
                             let kv = cfstr("AXValue");
                             let cftxt = cfstr(&raw_text);
                             let err = AXUIElementSetAttributeValue(el, kv, cftxt);
@@ -2087,6 +2370,7 @@ fn main() {
                         eprintln!("ERROR: 找不到輸入框 '{}'", in_title);
                         process::exit(ExitCode::NotFound as i32);
                     };
+                    check_element_safety(cmd, app_name, &r.role, &r.title, &r.desc, &policy);
                     let cx = if r.width > 260 { r.x as f64 + (r.width as f64 * 0.3).min(180.0) } else { r.mid_x };
                     click_point(cx, r.mid_y);
                     free_ax_matches(found);
@@ -2124,6 +2408,7 @@ fn main() {
                     eprintln!("ERROR: 找不到目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let delim = flag_val(&args, "--delimiter").unwrap_or(">");
                 let parts: Vec<&str> = path_str.split(delim).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
                 if parts.is_empty() {
@@ -2251,6 +2536,7 @@ fn main() {
                     eprintln!("ERROR: 找不到目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
                 if explicit_activate && !has_flag(&args, "--no-activate") {
