@@ -54,6 +54,7 @@ const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
@@ -146,6 +147,8 @@ extern "C" {
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(source: CGEventSourceRef, mouse_type: u32, cursor_pos: CGPoint, mouse_button: u32) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, virtual_key: u16, key_down: bool) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent2(source: CGEventSourceRef, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> CGEventRef;
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventPostToPid(pid: i32, event: CGEventRef);
@@ -766,6 +769,7 @@ unsafe fn hit_test_top_pid(x: f64, y: f64) -> Option<i32> {
 
 const FOCUS_LOCK_PATH: &str = "/tmp/macaxctl.focus.lock";
 const RESTORE_STATE_PATH: &str = "/tmp/macaxctl.restore.json";
+const LAST_SELF_HID_PATH: &str = "/tmp/macaxctl.self_hid";
 
 static LOCK_FD: AtomicI32 = AtomicI32::new(-1);
 static SAVED_PID: AtomicI32 = AtomicI32::new(0);
@@ -867,26 +871,52 @@ unsafe fn heal_stale_restore() {
 }
 
 unsafe fn check_user_idle(min_idle_sec: f64) -> bool {
-    let evs = [
-        K_CG_EVENT_KEY_DOWN,
-        K_CG_EVENT_MOUSE_MOVED,
-        K_CG_EVENT_LEFT_MOUSE_DOWN,
-        K_CG_EVENT_RIGHT_MOUSE_DOWN,
-        K_CG_EVENT_SCROLL_WHEEL,
-    ];
-    let min_since = evs
-        .iter()
-        .map(|&e| CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, e))
-        .fold(999.0_f64, f64::min);
-    if min_since < min_idle_sec {
-        return false;
-    }
     let flags = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION);
     let mods = K_CG_EVENT_FLAG_MASK_COMMAND
         | K_CG_EVENT_FLAG_MASK_SHIFT
         | K_CG_EVENT_FLAG_MASK_ALTERNATE
         | K_CG_EVENT_FLAG_MASK_CONTROL;
-    (flags & mods) == 0
+    if (flags & mods) != 0 {
+        return false;
+    }
+    let key_since = CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_CG_EVENT_KEY_DOWN);
+    if key_since < min_idle_sec {
+        return false;
+    }
+    let ptr_evs = [
+        K_CG_EVENT_MOUSE_MOVED,
+        K_CG_EVENT_LEFT_MOUSE_DOWN,
+        K_CG_EVENT_RIGHT_MOUSE_DOWN,
+        K_CG_EVENT_SCROLL_WHEEL,
+    ];
+    let min_ptr = ptr_evs
+        .iter()
+        .map(|&e| CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, e))
+        .fold(999.0_f64, f64::min);
+    if min_ptr < min_idle_sec {
+        // 若剛結束本工具自身的瞬間奪焦歸還 (< 1.5s) 且游標未離開歸還座標超過 4px，不將自身合成歸還誤判為使用者滑鼠操作
+        if let Ok(txt) = fs::read_to_string(LAST_SELF_HID_PATH) {
+            let parts: Vec<&str> = txt.trim().split(',').collect();
+            if parts.len() == 3 {
+                let ts: f64 = parts[0].parse().unwrap_or(0.0);
+                let sx: f64 = parts[1].parse().unwrap_or(0.0);
+                let sy: f64 = parts[2].parse().unwrap_or(0.0);
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                if (now - ts) >= 0.0 && (now - ts) < 1.5 {
+                    let ev = CGEventCreate(ptr::null_mut());
+                    if !ev.is_null() {
+                        let loc = CGEventGetLocation(ev);
+                        CFRelease(ev);
+                        if (loc.x - sx).hypot(loc.y - sy) <= 4.0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    true
 }
 
 unsafe fn begin_focus_steal(restore_on_end: bool) {
@@ -941,6 +971,10 @@ unsafe fn finish_focus_steal() -> bool {
         SAVED_WIN_AX = ptr::null();
     }
     SAVED_PID.store(0, Ordering::SeqCst);
+    let (mx, my) = (ptr::addr_of!(SAVED_MOUSE_X).read(), ptr::addr_of!(SAVED_MOUSE_Y).read());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let _ = fs::write(LAST_SELF_HID_PATH, format!("{:.3},{:.1},{:.1}", now, mx, my));
+    let _ = fs::set_permissions(LAST_SELF_HID_PATH, fs::Permissions::from_mode(0o600));
     let _ = fs::remove_file(RESTORE_STATE_PATH);
     release_focus_lock();
     restored
@@ -1002,17 +1036,17 @@ unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_
     ok
 }
 
-unsafe fn prepare_focus_steal(app: &AppInfo, ax_app: AXUIElementRef, restore_flag: bool, force_focus: bool, require_front: bool) -> Option<ExitCode> {
+unsafe fn prepare_focus_steal(app: &AppInfo, ax_app: AXUIElementRef, require_front: bool) -> Option<ExitCode> {
     if !acquire_focus_lock(5.0) {
         eprintln!("ERROR: 等待焦點互斥鎖逾時");
         return Some(ExitCode::LockTimeout);
     }
-    if !force_focus && !check_user_idle(0.8) {
+    if !check_user_idle(0.8) {
         release_focus_lock();
         eprintln!("ERROR: 偵測到使用者正在輸入或操作滑鼠，主動避讓不搶焦點");
         return Some(ExitCode::UserActive);
     }
-    begin_focus_steal(restore_flag);
+    begin_focus_steal(true);
     if !activate_target_window(app, ax_app, require_front) {
         let _ = finish_focus_steal();
         return Some(ExitCode::FocusFailed);
@@ -1319,6 +1353,38 @@ unsafe fn post_mouse_to_pid(pid: i32, x: f64, y: f64) -> bool {
     ok
 }
 
+unsafe fn post_scroll(to_pid: Option<i32>, x: f64, y: f64, dy: i32, dx: i32, repeat: usize) -> bool {
+    let pt = CGPoint { x, y };
+    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+    if !src.is_null() {
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+    }
+    if to_pid.is_none() {
+        CGWarpMouseCursorPosition(pt);
+        CGAssociateMouseAndMouseCursorPosition(1);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut ok = false;
+    for i in 0..repeat.max(1) {
+        let ev = CGEventCreateScrollWheelEvent2(src, K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, dx, 0);
+        if !ev.is_null() {
+            CGEventSetLocation(ev, pt);
+            if let Some(pid) = to_pid {
+                CGEventPostToPid(pid, ev);
+            } else {
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            }
+            CFRelease(ev);
+            ok = true;
+        }
+        if i + 1 < repeat.max(1) {
+            thread::sleep(Duration::from_millis(45));
+        }
+    }
+    if !src.is_null() { CFRelease(src); }
+    ok
+}
+
 fn key_code(name: &str) -> Option<u16> {
     match name.to_lowercase().as_str() {
         "a" => Some(0), "s" => Some(1), "d" => Some(2), "f" => Some(3), "h" => Some(4),
@@ -1326,11 +1392,15 @@ fn key_code(name: &str) -> Option<u16> {
         "b" => Some(11), "q" => Some(12), "w" => Some(13), "e" => Some(14), "r" => Some(15),
         "y" => Some(16), "t" => Some(17),
         "1" => Some(18), "2" => Some(19), "3" => Some(20), "4" => Some(21), "6" => Some(22),
-        "5" => Some(23), "9" => Some(25), "7" => Some(26), "8" => Some(28), "0" => Some(29),
+        "5" => Some(23), "equal" | "=" => Some(24), "9" => Some(25), "7" => Some(26),
+        "minus" | "-" => Some(27), "8" => Some(28), "0" => Some(29),
         "o" => Some(31), "u" => Some(32), "i" => Some(34), "p" => Some(35),
         "enter" | "return" => Some(36), "l" => Some(37), "j" => Some(38), "k" => Some(40),
-        "n" => Some(45), "m" => Some(46), "tab" => Some(48), "space" => Some(49),
+        "comma" | "," => Some(43), "slash" | "/" => Some(44), "n" => Some(45), "m" => Some(46),
+        "period" | "." => Some(47), "tab" => Some(48), "space" => Some(49),
         "backspace" | "delete" => Some(51), "esc" | "escape" => Some(53),
+        "home" => Some(115), "pageup" | "page_up" => Some(116),
+        "end" => Some(119), "pagedown" | "page_down" => Some(121),
         "left" => Some(123), "right" => Some(124), "down" => Some(125), "up" => Some(126),
         _ => None,
     }
@@ -1458,7 +1528,7 @@ unsafe fn capture_image(win: Option<&WinInfo>, bounds_mode: bool, full_mode: boo
         cmd.args(["-x", "-R", &rect_arg, out_path]);
     } else {
         let w = win.unwrap();
-        cmd.args(["-x", "-l", &w.window_id.to_string(), out_path]);
+        cmd.args(["-o", "-x", "-l", &w.window_id.to_string(), out_path]);
     }
     match cmd.status() {
         Ok(st) if st.success() => {
@@ -1567,26 +1637,23 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FocusMode {
     Never,
-    Auto,
-    Always,
+    Fallback,
 }
 
-fn resolve_focus_mode(args: &[String], explicit_mode: Option<&str>) -> FocusMode {
+fn resolve_focus_mode(args: &[String]) -> FocusMode {
     if has_flag(args, "--no-activate") {
         return FocusMode::Never;
     }
     if let Some(f) = flag_val(args, "--focus") {
         return match f.to_lowercase().as_str() {
-            "never" => FocusMode::Never,
-            "always" => FocusMode::Always,
-            _ => FocusMode::Auto,
+            "fallback" | "auto" => FocusMode::Fallback,
+            _ => FocusMode::Never,
         };
     }
-    match explicit_mode {
-        Some("cgevent") => FocusMode::Always,
-        Some("ax") => FocusMode::Never,
-        _ => FocusMode::Auto,
+    if has_flag(args, "--allow-focus-fallback") || has_flag(args, "--fallback-focus") {
+        return FocusMode::Fallback;
     }
+    FocusMode::Never
 }
 
 fn normalize_ellipsis(s: &str) -> String {
@@ -1798,17 +1865,21 @@ unsafe fn list_displays_json() -> Vec<String> {
 
 fn print_usage() {
     println!(
-        "macaxctl-rs — macOS x86 Zero-Focus 優先 + 瞬間奪焦歸還雙軌自動化工具 (Rust 零依賴原生實作)
+        "macaxctl — macOS x86 預設嚴格非奪焦 (Zero-Focus) + fallback 瞬間奪焦歸還雙軌自動化工具 (Rust 零依賴原生實作)
 用法:
-  macaxctl-rs doctor  [--app <AppName>] [--json]
-  macaxctl-rs status  [--app <AppName>] [--all-spaces] [--json]
-  macaxctl-rs tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--activate] [--json]
-  macaxctl-rs click   (--app <AppName> (--title <text> | --ocr-text <text>) ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --x <x> --y <y> [--app <AppName>]) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
-  macaxctl-rs key     --app <AppName> --key <r|enter|esc|...> [--cmd] [--shift] [--opt] [--ctrl] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--intent <str>] [--json]
-  macaxctl-rs paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus auto|never|always] [--intent <str>] [--json]
-  macaxctl-rs menu    --app <AppName> --path \"選單>項目\" [--delimiter \">\"] [--focus auto|never|always] [--no-restore-focus] [--intent <str>] [--json]
-  macaxctl-rs wait    --app <AppName> (--appear <text> | --disappear <text>) [--role ...] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--activate] [--json]
-  macaxctl-rs capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--activate] [--json]"
+  macaxctl doctor  [--app <AppName>] [--json]
+  macaxctl status  [--app <AppName>] [--all-spaces] [--json]
+  macaxctl tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--json]
+  macaxctl click   (--app <AppName> (--title <text> | --ocr-text <text>) [--focus never|fallback] [--allow-focus-fallback] ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --app <AppName> --x <x> --y <y>) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
+  macaxctl key     --app <AppName> --key <name> [--cmd] [--shift] [--opt] [--ctrl] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+                   支援按鍵: a..z, 0..9, enter/return, tab, space, backspace/delete, esc, left/right/up/down, home, end, pageup, pagedown, comma(,), period(.), slash(/), minus(-), equal(=)
+  macaxctl paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+  macaxctl menu    --app <AppName> --path \"選單>項目\" [--delimiter \">\"] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+  macaxctl scroll  --app <AppName> [--dy <-8>] [--dx <0>] [--repeat <1>] [--x <x> --y <y> | --nx <0..1000> --ny <0..1000>] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+  macaxctl wait    --app <AppName> (--appear <text> | --disappear <text>) [--role ...] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--json]
+  macaxctl capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--json]
+說明:
+  預設一律為非奪焦 (never)；已禁用 --force-focus / --no-restore-focus / --focus always / --mode cgevent / --activate。"
     );
 }
 
@@ -1822,12 +1893,42 @@ fn main() {
     }
     let cmd = args[0].as_str();
     let as_json = has_flag(&args, "--json");
-    let restore_flag = !has_flag(&args, "--no-restore-focus");
-    let force_focus = has_flag(&args, "--force-focus");
     let no_auto_fallback = has_flag(&args, "--no-auto-fallback");
-    let explicit_activate = has_flag(&args, "--activate");
     let policy = parse_policy_config(&args);
     enforce_capability_and_bundle(cmd, None, &policy);
+
+    let forced_flag = if has_flag(&args, "--force-focus") {
+        Some("--force-focus")
+    } else if has_flag(&args, "--no-restore-focus") {
+        Some("--no-restore-focus")
+    } else if has_flag(&args, "--activate") {
+        Some("--activate")
+    } else if flag_val(&args, "--focus").map(|v| v.eq_ignore_ascii_case("always")).unwrap_or(false) {
+        Some("--focus always")
+    } else if flag_val(&args, "--mode").map(|v| v.eq_ignore_ascii_case("cgevent")).unwrap_or(false) {
+        Some("--mode cgevent")
+    } else {
+        None
+    };
+    if let Some(bad) = forced_flag {
+        if as_json {
+            println!(
+                "{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"forced_focus_disabled\",\"flag\":{},\"cmd\":{}}}",
+                json_escape(bad),
+                json_escape(cmd)
+            );
+        }
+        eprintln!("ERROR: 已禁用強制奪取焦點旗標 '{}'（預設嚴格非奪焦；僅允許 --focus fallback / --allow-focus-fallback 於失敗時瞬間奪焦並立刻歸還）", bad);
+        append_audit_log(&policy, cmd, flag_val(&args, "--app"), "forced_focus_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+        process::exit(ExitCode::PolicyBlocked as i32);
+    }
+    if let Some(f) = flag_val(&args, "--focus") {
+        let low = f.to_lowercase();
+        if !matches!(low.as_str(), "never" | "fallback" | "auto") {
+            eprintln!("ERROR: 不支援的 --focus 值 '{}'（僅允許 never | fallback | auto）", f);
+            process::exit(ExitCode::Error as i32);
+        }
+    }
 
     unsafe {
         match cmd {
@@ -1900,11 +2001,7 @@ fn main() {
                 };
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
-                if explicit_activate && !has_flag(&args, "--no-activate") {
-                    let _ = activate_target_window(&app, ax_app, false);
-                } else {
-                    thread::sleep(Duration::from_millis(150));
-                }
+                thread::sleep(Duration::from_millis(150));
 
                 let scope = flag_val(&args, "--scope").unwrap_or("window");
                 let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXLink,AXStaticText,AXTextField");
@@ -1968,7 +2065,7 @@ fn main() {
                 };
 
                 if let Some((x, y, is_norm)) = coord_xy {
-                    let fmode = resolve_focus_mode(&args, Some("cgevent"));
+                    let fmode = resolve_focus_mode(&args);
                     let coord_tag = if is_norm { "cgevent_norm" } else { "cgevent" };
                     if let Some(app_name) = flag_val(&args, "--app") {
                         if let Some(app) = find_app(app_name) {
@@ -1987,34 +2084,34 @@ fn main() {
                                 process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::FocusFailed as i32 });
                             }
                         }
-                        eprintln!("ERROR: --no-activate/--focus never 下禁止純全域座標點擊");
+                        eprintln!("ERROR: 預設非奪焦模式下禁止純全域座標點擊，請指定 --app");
                         process::exit(ExitCode::FocusFailed as i32);
                     }
-                    let mut restored = false;
-                    let app_name_opt = flag_val(&args, "--app");
-                    if let Some(app_name) = app_name_opt {
-                        if let Some(app) = find_app(app_name) {
-                            let ax_app = AXUIElementCreateApplication(app.pid);
-                            if let Some(code) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
-                                process::exit(code as i32);
-                            }
-                            if let Some(hpid) = hit_test_top_pid(x, y) {
-                                if hpid != app.pid {
-                                    let _ = finish_focus_steal();
-                                    eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", x, y, hpid, app.pid);
-                                    process::exit(ExitCode::FocusFailed as i32);
-                                }
-                            }
-                            click_point(x, y);
-                            restored = finish_focus_steal();
-                            CFRelease(ax_app);
-                            CFRelease(app.obj);
-                        }
-                    } else {
-                        click_point(x, y);
+                    let Some(app_name) = flag_val(&args, "--app") else {
+                        eprintln!("ERROR: fallback 座標點擊仍必須指定 --app 以進行 Hit-Test 與焦點還原");
+                        process::exit(ExitCode::FocusFailed as i32);
+                    };
+                    let Some(app) = find_app(app_name) else {
+                        eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let ax_app = AXUIElementCreateApplication(app.pid);
+                    if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
+                        process::exit(code as i32);
                     }
-                    let ps = collect_post_state_json(app_name_opt);
-                    append_audit_log(&policy, cmd, app_name_opt, coord_tag, restored, "allowed", 0);
+                    if let Some(hpid) = hit_test_top_pid(x, y) {
+                        if hpid != app.pid {
+                            let _ = finish_focus_steal();
+                            eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", x, y, hpid, app.pid);
+                            process::exit(ExitCode::FocusFailed as i32);
+                        }
+                    }
+                    click_point(x, y);
+                    let restored = finish_focus_steal();
+                    CFRelease(ax_app);
+                    CFRelease(app.obj);
+                    let ps = collect_post_state_json(Some(app_name));
+                    append_audit_log(&policy, cmd, Some(app_name), coord_tag, restored, "allowed", 0);
                     println!("{{\"ok\":true,\"method\":{},\"x\":{},\"y\":{},\"focusRestored\":{},\"postState\":{}}}", json_escape(coord_tag), x, y, restored, ps);
                     process::exit(ExitCode::Ok as i32);
                 }
@@ -2034,7 +2131,7 @@ fn main() {
                 enable_web_accessibility(ax_app);
 
                 let click_mode = flag_val(&args, "--mode").unwrap_or("auto");
-                let fmode = resolve_focus_mode(&args, Some(click_mode));
+                let fmode = resolve_focus_mode(&args);
                 let scope = flag_val(&args, "--scope").unwrap_or("window");
                 let top_win = visible_main_windows(app_name).into_iter().next();
                 let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y));
@@ -2067,7 +2164,7 @@ fn main() {
                         .collect();
                     if let Some(&&(el, ref item)) = select_match(&matched_refs, &args) {
                         check_element_safety(cmd, app_name, &item.role, &item.title, &item.desc, &policy);
-                        if fmode != FocusMode::Always && click_mode != "cgevent" {
+                        {
                             let before = capture_signature(ax_app, scope, el);
                             let err = ax_press(el);
                             if err == K_AX_ERROR_SUCCESS {
@@ -2095,11 +2192,11 @@ fn main() {
                                     process::exit(ExitCode::Uncertain as i32);
                                 }
                                 if fmode == FocusMode::Never {
-                                    eprintln!("ERROR: --focus never 下 AXPress 無變化，禁止奪焦 fallback");
+                                    eprintln!("ERROR: 預設非奪焦模式下 AXPress 無變化，禁止奪焦 fallback（若需降級瞬間奪焦並立即歸還，請傳入 --focus fallback / --allow-focus-fallback）");
                                     process::exit(ExitCode::FocusFailed as i32);
                                 }
                             } else if click_mode == "ax" || fmode == FocusMode::Never {
-                                eprintln!("ERROR: AXPress 失敗 (code={}) for '{}'", err, target_text);
+                                eprintln!("ERROR: AXPress 失敗 (code={}) for '{}'（預設非奪焦模式禁止奪焦；若需 fallback 請傳入 --focus fallback）", err, target_text);
                                 process::exit(ExitCode::NotFound as i32);
                             }
                         }
@@ -2119,7 +2216,7 @@ fn main() {
                             eprintln!("ERROR: 元件無可見座標且 AXPress 未生效: '{}'", target_text);
                             process::exit(ExitCode::FocusFailed as i32);
                         }
-                        if let Some(code) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
+                        if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
                             process::exit(code as i32);
                         }
                         let fresh = ax_rect(el);
@@ -2178,7 +2275,7 @@ fn main() {
                         if let Some(&hit_box) = select_match(&ocr_matches, &args) {
                             if fmode == FocusMode::Never {
                                 if is_browser_app(Some(&app), app_name) {
-                                    eprintln!("ERROR: --focus never 下禁止對瀏覽器送出前景 OCR 點擊");
+                                    eprintln!("ERROR: 預設非奪焦模式下禁止對瀏覽器送出前景 OCR 點擊；如需降級瞬間奪焦並立即歸還，請傳入 --focus fallback / --allow-focus-fallback");
                                     process::exit(ExitCode::FocusFailed as i32);
                                 }
                                 let ok = post_mouse_to_pid(app.pid, hit_box.mid_x, hit_box.mid_y);
@@ -2189,7 +2286,7 @@ fn main() {
                                 );
                                 process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::FocusFailed as i32 });
                             }
-                            if let Some(code) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
+                            if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
                                 process::exit(code as i32);
                             }
                             if let Some(hpid) = hit_test_top_pid(hit_box.mid_x, hit_box.mid_y) {
@@ -2227,14 +2324,14 @@ fn main() {
                     process::exit(ExitCode::Error as i32);
                 };
                 let ax_app = AXUIElementCreateApplication(app.pid);
-                let fmode = resolve_focus_mode(&args, flag_val(&args, "--mode"));
+                let fmode = resolve_focus_mode(&args);
                 let mut flags = 0u64;
                 if has_flag(&args, "--cmd") { flags |= K_CG_EVENT_FLAG_MASK_COMMAND; }
                 if has_flag(&args, "--shift") { flags |= K_CG_EVENT_FLAG_MASK_SHIFT; }
                 if has_flag(&args, "--opt") || has_flag(&args, "--alt") { flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE; }
                 if has_flag(&args, "--ctrl") { flags |= K_CG_EVENT_FLAG_MASK_CONTROL; }
 
-                if fmode != FocusMode::Always {
+                {
                     let b_wins = ax_children(ax_app, "AXWindows");
                     let b_cnt = b_wins.len();
                     let b_title = b_wins.first().map(|&w| ax_str(w, "AXTitle")).unwrap_or_default();
@@ -2264,7 +2361,7 @@ fn main() {
                     }
                 }
 
-                if let Some(ec) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
+                if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
                     process::exit(ec as i32);
                 }
                 send_key(code, flags, None);
@@ -2300,12 +2397,12 @@ fn main() {
 
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
-                let fmode = resolve_focus_mode(&args, None);
+                let fmode = resolve_focus_mode(&args);
                 let submitted = has_flag(&args, "--submit");
                 let restore_pb = has_flag(&args, "--restore-clipboard");
                 let concealed = has_flag(&args, "--concealed");
 
-                if fmode != FocusMode::Always && !submitted {
+                if !submitted {
                     if let Some(in_title) = flag_val(&args, "--title") {
                         let role_str = flag_val(&args, "--role").unwrap_or("AXTextArea,AXTextField");
                         let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
@@ -2339,11 +2436,11 @@ fn main() {
                 }
 
                 if fmode == FocusMode::Never {
-                    eprintln!("ERROR: --focus never 下無法執行前景 Cmd+V 貼上");
+                    eprintln!("ERROR: 預設非奪焦模式下禁止前景 Cmd+V 貼上（如需降級瞬間奪焦並立即歸還，請傳入 --focus fallback / --allow-focus-fallback）");
                     process::exit(ExitCode::FocusFailed as i32);
                 }
 
-                if let Some(ec) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, true) {
+                if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
                     process::exit(ec as i32);
                 }
 
@@ -2417,14 +2514,8 @@ fn main() {
                 }
 
                 let ax_app = AXUIElementCreateApplication(app.pid);
-                let fmode = resolve_focus_mode(&args, Some("ax"));
+                let fmode = resolve_focus_mode(&args);
                 let mut did_steal = false;
-                if fmode == FocusMode::Always {
-                    if let Some(ec) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, false) {
-                        process::exit(ec as i32);
-                    }
-                    did_steal = true;
-                }
 
                 let run_menu = || -> Result<Vec<String>, String> {
                     let Some(mb) = ax_attr(ax_app, "AXMenuBar") else {
@@ -2432,7 +2523,8 @@ fn main() {
                     };
                     let mut container = mb;
                     let mut traversed = Vec::new();
-                    for seg in &parts {
+                    for (idx, seg) in parts.iter().enumerate() {
+                        let is_leaf = idx + 1 == parts.len();
                         let norm_seg = normalize_ellipsis(seg);
                         let bare_seg = strip_ellipsis(seg);
                         let children = ax_children(container, "AXChildren");
@@ -2466,16 +2558,24 @@ fn main() {
                             if !traversed.is_empty() { send_key(53, 0, Some(app.pid)); }
                             return Err(format!("選單找不到 '{}'", seg));
                         };
-                        let err = ax_press(chosen);
-                        if err != K_AX_ERROR_SUCCESS {
-                            CFRelease(chosen);
-                            CFRelease(container);
-                            if !traversed.is_empty() { send_key(53, 0, Some(app.pid)); }
-                            return Err(format!("選單 AXPress '{}' 失敗 (code={})", hit_title, err));
+                        let mut sub = if !is_leaf { ax_children(chosen, "AXChildren") } else { Vec::new() };
+                        if is_leaf || sub.is_empty() {
+                            let err = ax_press(chosen);
+                            if err != K_AX_ERROR_SUCCESS {
+                                for s in sub { CFRelease(s); }
+                                CFRelease(chosen);
+                                CFRelease(container);
+                                if !traversed.is_empty() { send_key(53, 0, Some(app.pid)); }
+                                return Err(format!("選單 AXPress '{}' 失敗 (code={})", hit_title, err));
+                            }
+                            traversed.push(hit_title);
+                            if !is_leaf {
+                                thread::sleep(Duration::from_millis(120));
+                                sub = ax_children(chosen, "AXChildren");
+                            }
+                        } else {
+                            traversed.push(hit_title);
                         }
-                        traversed.push(hit_title);
-                        thread::sleep(Duration::from_millis(120));
-                        let sub = ax_children(chosen, "AXChildren");
                         CFRelease(chosen);
                         CFRelease(container);
                         if let Some(&first_sub) = sub.first() {
@@ -2494,8 +2594,8 @@ fn main() {
                 };
 
                 let mut res = run_menu();
-                if res.is_err() && fmode == FocusMode::Auto {
-                    if let Some(ec) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, false) {
+                if res.is_err() && fmode == FocusMode::Fallback {
+                    if let Some(ec) = prepare_focus_steal(&app, ax_app, false) {
                         process::exit(ec as i32);
                     }
                     did_steal = true;
@@ -2521,6 +2621,80 @@ fn main() {
                 }
             }
 
+            "scroll" => {
+                let Some(app_name) = flag_val(&args, "--app") else {
+                    eprintln!("ERROR: --app 必填");
+                    process::exit(ExitCode::Error as i32);
+                };
+                let Some(app) = find_app(app_name) else {
+                    eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
+                    process::exit(ExitCode::Error as i32);
+                };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
+                let fmode = resolve_focus_mode(&args);
+                let dy = flag_val(&args, "--dy").and_then(|s| s.parse::<i32>().ok()).unwrap_or(-8);
+                let dx = flag_val(&args, "--dx").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                let repeat = flag_val(&args, "--repeat").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 50);
+
+                let (sx, sy) = if let (Some(nxs), Some(nys)) = (flag_val(&args, "--nx"), flag_val(&args, "--ny")) {
+                    let (Ok(nx), Ok(ny)) = (nxs.parse::<f64>(), nys.parse::<f64>()) else {
+                        eprintln!("ERROR: --nx/--ny 需為數字 (0..1000)");
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let Some(w) = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                        list_visible_windows(Some(app_name), false).into_iter().find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                    }) else {
+                        eprintln!("ERROR: 找不到 '{}' 可見視窗以換算 --nx/--ny", app_name);
+                        process::exit(ExitCode::NotFound as i32);
+                    };
+                    (w.x + (nx.clamp(0.0, 1000.0) / 1000.0) * w.width, w.y + (ny.clamp(0.0, 1000.0) / 1000.0) * w.height)
+                } else if let (Some(xs), Some(ys)) = (flag_val(&args, "--x"), flag_val(&args, "--y")) {
+                    (xs.parse::<f64>().unwrap_or(0.0), ys.parse::<f64>().unwrap_or(0.0))
+                } else if let Some(w) = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                    list_visible_windows(Some(app_name), false).into_iter().find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                }) {
+                    (w.x + w.width * 0.5, w.y + w.height * 0.5)
+                } else {
+                    eprintln!("ERROR: 找不到 '{}' 可見視窗座標", app_name);
+                    process::exit(ExitCode::NotFound as i32);
+                };
+
+                if fmode == FocusMode::Never {
+                    let ok = post_scroll(Some(app.pid), sx, sy, dy, dx, repeat);
+                    let ps = collect_post_state_json(Some(app_name));
+                    append_audit_log(&policy, cmd, Some(app_name), "postToPid_scroll", false, "allowed", if ok { 0 } else { ExitCode::FocusFailed as i32 });
+                    println!(
+                        "{{\"ok\":{},\"method\":\"postToPid_scroll\",\"x\":{},\"y\":{},\"dy\":{},\"dx\":{},\"repeat\":{},\"focusRestored\":false,\"postState\":{}}}",
+                        ok, sx, sy, dy, dx, repeat, ps
+                    );
+                    CFRelease(app.obj);
+                    process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::FocusFailed as i32 });
+                }
+
+                let ax_app = AXUIElementCreateApplication(app.pid);
+                if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
+                    process::exit(ec as i32);
+                }
+                if let Some(hpid) = hit_test_top_pid(sx, sy) {
+                    if hpid != app.pid {
+                        let _ = finish_focus_steal();
+                        eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", sx, sy, hpid, app.pid);
+                        process::exit(ExitCode::FocusFailed as i32);
+                    }
+                }
+                let ok = post_scroll(None, sx, sy, dy, dx, repeat);
+                let restored = finish_focus_steal();
+                CFRelease(ax_app);
+                CFRelease(app.obj);
+                let ps = collect_post_state_json(Some(app_name));
+                append_audit_log(&policy, cmd, Some(app_name), "scroll_restore", restored, "allowed", if ok { 0 } else { ExitCode::FocusFailed as i32 });
+                println!(
+                    "{{\"ok\":{},\"method\":\"scroll_restore\",\"x\":{},\"y\":{},\"dy\":{},\"dx\":{},\"repeat\":{},\"focusRestored\":{},\"postState\":{}}}",
+                    ok, sx, sy, dy, dx, repeat, restored, ps
+                );
+                process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::FocusFailed as i32 });
+            }
+
             "wait" => {
                 let appear_t = flag_val(&args, "--appear");
                 let disappear_t = flag_val(&args, "--disappear");
@@ -2539,9 +2713,6 @@ fn main() {
                 enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
-                if explicit_activate && !has_flag(&args, "--no-activate") {
-                    let _ = activate_target_window(&app, ax_app, false);
-                }
 
                 let scope = flag_val(&args, "--scope").unwrap_or("window");
                 let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXStaticText,AXLink,AXTextField,AXTextArea");
@@ -2642,19 +2813,7 @@ fn main() {
                 };
                 let full_mode = has_flag(&args, "--full");
                 let bounds_mode = has_flag(&args, "--bounds");
-                let mut did_steal = false;
-                let mut restored = false;
-                if bounds_mode && explicit_activate && !has_flag(&args, "--no-activate") {
-                    if let Some(app) = find_app(app_name) {
-                        let ax_app = AXUIElementCreateApplication(app.pid);
-                        if let Some(ec) = prepare_focus_steal(&app, ax_app, restore_flag, force_focus, false) {
-                            process::exit(ec as i32);
-                        }
-                        did_steal = true;
-                        CFRelease(ax_app);
-                        CFRelease(app.obj);
-                    }
-                }
+                let restored = false;
 
                 let mut wins = visible_main_windows(app_name);
                 if wins.is_empty() && !bounds_mode && !full_mode {
@@ -2664,7 +2823,6 @@ fn main() {
                         .collect();
                 }
                 if !full_mode && wins.is_empty() {
-                    if did_steal { let _ = finish_focus_steal(); }
                     eprintln!("ERROR: 找不到符合 '{}' 的可見主視窗", app_name);
                     process::exit(ExitCode::NotFound as i32);
                 }
@@ -2678,7 +2836,6 @@ fn main() {
                     .unwrap_or_else(|| format!("{}/{}_{}.png", default_dir, safe_name, ts));
 
                 let (cap_ok, method) = capture_image(win, bounds_mode, full_mode, &out_path);
-                if did_steal { restored = finish_focus_steal(); }
                 if !cap_ok {
                     eprintln!("ERROR: 截圖失敗 ({})", method);
                     process::exit(ExitCode::CaptureOrPerm as i32);

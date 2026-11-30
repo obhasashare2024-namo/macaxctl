@@ -11,20 +11,20 @@ description: macOS Intel x86_64 原生「零遠端 LLM」Zero-Focus 優先 + 瞬
 
 ---
 
-## 一、雙軌執行策略矩陣（預設 Zero-Focus ➔ 不順利才瞬間奪焦歸還）
+## 一、雙軌執行策略矩陣（預設嚴格 Zero-Focus ➔ 僅顯式 fallback 才瞬間奪焦歸還）
 
 | 旗標組合 | L0 (`AXPress` / `AXMenuBar` / `AXValue`) | L1 (`CGEvent.postToPid` + `SCK` 截圖) | L2 (瞬間奪焦 + 立刻歸還原焦點/游標) | `--fallback-ocr` 行為 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`--focus auto`（預設）** | 優先執行並以 `AXSnapshot` 輪詢驗證 | 背景鍵盤/支援場景使用（`.privateState`, `localEventsSuppressionInterval = 0`） | 僅在 L0/L1 無可觀測變化且重檢目標仍在時觸發，結束立刻還原 | 先背景 `SCK` 抓圖識字，再依情況選背景或瞬間奪焦點擊後歸還 |
-| **`--focus never` 或 `--no-activate`** | 允許 | 允許（嚴格不奪焦） | **嚴格禁止**（不切換前景；瀏覽器 HID OCR 點擊亦禁止，回傳 exit `4`） | 僅限非瀏覽器原生應用背景投遞 |
-| **`--focus always` 或 `--mode cgevent`** | 跳過 | 跳過 | 直接取鎖檢查閒置 ➔ 奪焦點擊 ➔ 立刻歸還（可用 `--no-restore-focus` 關閉歸還） | 截圖識字後直接 L2 點擊並歸還 |
+| **預設 / `--focus never` / `--no-activate`** | 允許 | 允許（嚴格不奪焦） | **嚴格禁止**（不切換前景；瀏覽器 HID OCR 點擊亦禁止，回傳 exit `4`） | 僅限非瀏覽器原生應用背景投遞 |
+| **`--focus fallback` / `--allow-focus-fallback`**（相容 `--focus auto`） | 優先執行並以 `AXSnapshot` 輪詢驗證 | 背景鍵盤/支援場景使用（`.privateState`, `localEventsSuppressionInterval = 0`） | 僅在 L0/L1 無可觀測變化且重檢目標仍在時觸發，結束**強制**立刻還原 | 先背景 `SCK` 抓圖識字，失敗後才瞬間奪焦點擊並強制歸還 |
+| **`--focus always` / `--mode cgevent` / `--force-focus` / `--no-restore-focus` / `--activate`** | — | — | **硬性禁用**（Rust 層直接阻斷並回傳 exit `14` `PolicyBlocked`，嚴禁繞過避讓或跳過歸還） | 阻斷 |
 | **加上 `--no-auto-fallback`** | 允許 | 允許 | 禁止自動升級（若 L0/L1 無可觀測變化則回 exit `13`，防非冪等按鈕連按） | 同左 |
 
 ### 防誤擊與現場還原安全護欄
 1. **全域互斥鎖**：使用 `flock`（`/tmp/macaxctl.focus.lock`，5 秒逾時 exit `11`）串行化會動用前景、游標或剪貼簿的操作。
-2. **人工操作避讓**：奪焦前檢查 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, ...)`（< `0.8s`）或按住 `Cmd/Shift/Opt/Ctrl`，偵測到使用者操作中直接中止（exit `12`），可由 `--force-focus` 顯式覆寫。
+2. **人工操作避讓**：奪焦前固定檢查 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, ...)`（< `0.8s`）或按住 `Cmd/Shift/Opt/Ctrl`，偵測到使用者操作中直接中止（exit `12`），無法覆寫。
 3. **座標 Hit-Test**：送出滑鼠 `CGEvent` 前以 `CGWindowListCopyWindowInfo` 驗證座標最上層視窗 PID 屬於目標 App，避免誤點遮擋視窗。
-4. **完整還原（`defer` + `SIGINT/SIGTERM/SIGHUP` + 狀態檔自癒）**：依序還原鼠標位置（`CGWarpMouseCursorPosition` + `CGAssociateMouseAndMouseCursorPosition(1)`）、原前景 App 與原本那個視窗（`kAXRaiseAction`）、以及完整多型別剪貼簿（比對 `changeCount` 防覆寫使用者新複製內容）。
+4. **不可關閉的完整還原（`defer` + `SIGINT/SIGTERM/SIGHUP` + 狀態檔自癒）**：依序還原鼠標位置（`CGWarpMouseCursorPosition` + `CGAssociateMouseAndMouseCursorPosition(1)`）、原前景 App 與原本那個視窗（`kAXRaiseAction`）、以及完整多型別剪貼簿（比對 `changeCount` 防覆寫使用者新複製內容）。
 
 ---
 
@@ -45,28 +45,31 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 "$MACAXCTL" tree --app "Muse" --scope all --query "電腦控制"
 "$MACAXCTL" tree --app "Muse" --scope menubar --role AXMenuBarItem,AXMenuItem --max-depth 3
 
-# 3. 點擊（預設 --focus auto 先試 AXPress 並比對前後狀態，無反應且元素仍在才 L2 瞬間奪焦歸還）
-"$MACAXCTL" click --app "Chromium Farm 001" --title "重试" --fallback-ocr
+# 3. 點擊（預設嚴格非奪焦 never；只有顯式帶 --focus fallback / --allow-focus-fallback 才於 L0 無變化後瞬間奪焦歸還）
+"$MACAXCTL" click --app "Chromium Farm 001" --title "重试" --focus fallback --fallback-ocr
 "$MACAXCTL" click --app "Muse" --scope all --title "使用電腦"
-"$MACAXCTL" click --app "Muse" --title "回覆" --last --focus never
+"$MACAXCTL" click --app "Muse" --title "回覆" --last
 "$MACAXCTL" click --app "Calculator" --ocr-text "5" --json
 
 # 4. 系統選單列導航（預設免奪焦嘗試 AXPress；自動相容 ... / … / ⋯ 省略號）
 "$MACAXCTL" menu --app "TextEdit" --path "檔案>新增" --json
 "$MACAXCTL" menu --app "Muse" --path "Muse>設定..." --json
 
-# 5. UTF-8 中文/長文貼上與快捷鍵（背景優先 L0 AXValue / postToPid；需前景貼上時自動瞬間奪焦並還原全型別剪貼簿）
-"$MACAXCTL" paste --app "TextEdit" --text "你好 macaxctl" --restore-clipboard --json
-"$MACAXCTL" paste --app "Muse" --title "傳送訊息" --contains --stdin --submit < msg.txt
+# 5. UTF-8 中文/長文貼上與快捷鍵（預設嚴格背景 L0 AXValue / postToPid；只有顯式帶 --focus fallback 才瞬間奪焦貼上並歸還）
+"$MACAXCTL" paste --app "TextEdit" --text "你好 macaxctl" --json
+"$MACAXCTL" paste --app "Muse" --title "傳送訊息" --contains --stdin --submit --focus fallback --restore-clipboard < msg.txt
 "$MACAXCTL" key --app "Chromium Farm 001" --key r --cmd
 
-# 6. 非阻塞狀態等待 / 彈窗看門狗（預設零奪焦）
+# 6. 滾輪捲動（預設零奪焦 postToPid_scroll；若 Qt/Web 不響應可帶 --focus fallback 瞬間奪焦滾動並歸還）
+"$MACAXCTL" scroll --app "Telegram" --dy -8 --repeat 3 --nx 500 --ny 550 --json
+
+# 7. 非阻塞狀態等待 / 彈窗看門狗（預設零奪焦）
 "$MACAXCTL" wait --app "Muse" --disappear "停止" --auto-press "一律允許,允許" --timeout 45 --json
 "$MACAXCTL" wait --app "TextEdit" --appear "你好 macaxctl" --timeout 10 --json
 
-# 7. 背景單窗截圖 + 本地 Vision OCR / 座標框（優先 ScreenCaptureKit，失敗/黑圖自動降級 screencapture）
+# 8. 背景單窗截圖 + 本地 Vision OCR / 座標框（優先 ScreenCaptureKit，失敗/黑圖自動降級 screencapture）
 "$MACAXCTL" capture --app "Chromium Farm 001" --ocr --json --out /Volumes/disk1/tmp/visual_verify/farm001.png
-"$MACAXCTL" capture --app "Muse" --bounds --boxes --activate --json --out /Volumes/disk1/tmp/visual_verify/muse.png
+"$MACAXCTL" capture --app "Muse" --bounds --boxes --json --out /Volumes/disk1/tmp/visual_verify/muse.png
 ```
 
 ### 退出碼契約
@@ -80,6 +83,8 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 | `11` | `LOCK_TIMEOUT` | 等待 `/tmp/macaxctl.focus.lock` 逾時 |
 | `12` | `USER_ACTIVE` | 偵測到使用者正在輸入或按住修飾鍵，主動避讓不搶焦 |
 | `13` | `UNCERTAIN` | `--no-auto-fallback` 下送出動作但無法觀測到狀態變化（防重複點擊） |
+| `14` | `POLICY_BLOCKED` | 命中禁用旗標（如強制奪焦 `--force-focus` / `--no-restore-focus` / `--focus always` / `--activate` / `--mode cgevent`）或敏感 Bundle 防護 |
+| `15` | `CONFIRMATION_REQUIRED` | 密碼框或危險按鈕需要 `--safety-ack` 二次確認 |
 
 ---
 
@@ -89,7 +94,7 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 - 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（呼叫 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`）
 - 守護與技能說明：[`farm_slave_guardian.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_slave_guardian.js) 與 [`webllm-farm/SKILL.md`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/SKILL.md)
 - **雙輪對齊策略（已落地於 `farm_reauth_macaxctl.js`）**：
-  1. `clickAny` 第一輪強制帶 `--focus never` 嘗試無焦點背景點擊；全部候選失敗後，第二輪改帶 `--focus auto --fallback-ocr` 允許瞬間奪焦並立即歸還原焦點。
+  1. `clickAny` 第一輪採預設無焦點背景點擊（`--focus never`）；全部候選失敗後，第二輪改帶 `--focus fallback --fallback-ocr` 允許先無焦點嘗試、失敗才瞬間奪焦並強制立即歸還原焦點。
   2. `capture --ocr --json --out` 維持 `{ ok, windowId, path, ocr }` 相容欄位（外加 `method: "sck"|"screencapture"`）。
   3. 瀏覽器實例（`Chromium Farm 001..00x`）未傳 `--min-y` 時依視窗上緣自動對齊分頁列過濾（`max(95, winY + 70)`），且以嚴格 Bundle ID／名稱比對取代危險子字串，避免誤判。
   4. **建議瀏覽器啟動參數**：建議為 Farm Chromium 實例保留 `--disable-backgrounding-occluded-windows` 與 `--disable-renderer-backgrounding`，避免視窗被遮擋時 SCK 抓到暫停合成的舊幀。

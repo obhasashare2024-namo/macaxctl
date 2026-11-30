@@ -1,10 +1,10 @@
 # macaxctl
 
-**Zero-Dependency Single-Binary macOS UI Automation & Local Vision OCR CLI (`Zero-Focus First + Momentary Restore-Focus Fallback`)**
+**Zero-Dependency Single-Binary Pure Rust macOS UI Automation & Local Vision OCR CLI (`Strict Zero-Focus Default + Explicit Momentary Restore-Focus Fallback`)**
 
 [![Release](https://img.shields.io/badge/Release-v1.0.0-blue.svg)](packages/)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20%7C%2015%20Sequoia%20(Intel%20x86__64)-lightgrey.svg)](scripts/build.sh)
-[![Frameworks](https://img.shields.io/badge/API-AXUIElement%20%7C%20ScreenCaptureKit%20%7C%20Vision-blueviolet.svg)](Sources/macaxctl/main.swift)
+[![Frameworks](https://img.shields.io/badge/API-AXUIElement%20%7C%20CoreGraphics%20%7C%20Vision-blueviolet.svg)](rust/src/main.rs)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 Release Packages](packages/) | [🤖 Agent Skill](skills/macaxctl/SKILL.md)
@@ -13,75 +13,70 @@
 
 ## Overview
 
-`macaxctl` (evolved from `mac-axocr`) provides **two zero-dependency native implementations** — single-file **Swift (`Sources/macaxctl/main.swift`)** and zero-crate **Rust (`rust/src/main.rs` -> `macaxctl-rs`)** — for deterministic macOS desktop, Electron, Catalyst, and Chromium UI automation with **zero remote LLM calls**, **zero third-party runtime/crate dependencies**, and **no private SkyLight SPIs**.
+`macaxctl` (evolved from `mac-axocr`) is a **zero-external-crate pure Rust CLI (`rust/src/main.rs`)** for deterministic macOS desktop, Qt, Electron, Catalyst, and Chromium UI automation with **zero remote LLM calls**, **zero third-party crate dependencies**, and **no private SkyLight SPIs**. (Legacy Swift source remains archived under `Sources/`.)
 
-Unlike pure pixel-clicking wrappers or heavy MCP agent frameworks, `macaxctl` implements a **Zero-Focus First** execution ladder with an automatic **Momentary Focus-Steal + Immediate Restore Fallback**:
+Instead of stealing focus or bypassing user safeguards, `macaxctl` enforces a **Strict Zero-Focus Default (`--focus never`)** and **permanently disables forced focus stealing** (`--force-focus`, `--no-restore-focus`, `--focus always`, `--mode cgevent`, and `--activate` all exit with `14` `PolicyBlocked`). Only when a caller explicitly opts into fallback (`--focus fallback` or `--allow-focus-fallback`, alias `--focus auto`) will `macaxctl` perform L0/L1 zero-focus first and escalate to a **Momentary Focus-Steal + Mandatory Immediate Restore** (`L2`) if L0/L1 cannot progress:
 
 ```mermaid
 flowchart TD
-    A["CLI Command (click / key / paste / menu / capture)"] --> B{"Focus Mode"}
-    B -- "--focus auto (Default)" --> C["L0 / L1 Zero-Focus Execution"]
-    C --> D["AXPress / AXMenuBar / AXValue / postToPid / ScreenCaptureKit"]
-    D --> E{"AXSnapshot Diff Verified?"}
-    E -- "Yes (Changed or Target Gone)" --> F["Done (focusRestored: false)"]
-    E -- "No and --no-auto-fallback" --> G["Exit 13 (UNCERTAIN - Prevent Double-Click)"]
-    E -- "No and Target Still Present" --> H["Acquire flock + Human Idle Check (< 0.8s)"]
-    B -- "--focus never / --no-activate" --> C
-    B -- "--focus always / --mode cgevent" --> H
+    A["CLI Command (click / key / paste / menu / scroll / capture)"] --> G0{"Forbidden Forced Flags?"}
+    G0 -- "--force-focus / --no-restore-focus / --focus always / --mode cgevent / --activate" --> X["Exit 14 (POLICY_BLOCKED)"]
+    G0 -- "Allowed" --> B{"Focus Mode"}
+    B -- "Default / --focus never / --no-activate" --> C["L0 / L1 Strict Zero-Focus Execution"]
+    C --> D["AXPress / AXMenuBar / AXValue / postToPid / screencapture -o"]
+    D --> E{"Succeeded / State Changed?"}
+    E -- "Yes" --> F["Done (focusRestored: false)"]
+    E -- "No (Default never)" --> F4["Exit 4 / Exit 2 (Refuse Focus Steal)"]
+    B -- "--focus fallback / --allow-focus-fallback" --> C2["Try L0 / L1 Zero-Focus First"]
+    C2 -- "Succeeded" --> F
+    C2 -- "No and --no-auto-fallback" --> G["Exit 13 (UNCERTAIN - Prevent Double-Click)"]
+    C2 -- "No and Target Still Present" --> H["Acquire flock + Human Idle Check (< 0.8s, self-restore grace)"]
     H --> I["Snapshot prevApp + prevWindow + prevMouseLoc + Pasteboard"]
     I --> J["Same-Space Raise / Cross-Space Activate + Hit-Test"]
-    J --> K["CGEvent Click / Cmd+V Paste + Verify"]
-    K --> L["defer / Signal-Safe Immediate Restore (Cursor -> prevApp -> prevWindow)"]
+    J --> K["CGEvent Click / Scroll / Cmd+V Paste + Verify"]
+    K --> L["Mandatory Signal-Safe Immediate Restore (Cursor -> prevApp -> prevWindow)"]
 ```
 
 ---
 
 ## Core Capabilities
 
-1. **Zero-Focus Default (`--focus auto`)**:
-   - **Background Window Capture (`ScreenCaptureKit`)**: `capture` prefers `SCScreenshotManager.captureImage` via a non-blocking `RunLoop.main` pump (`3.0s` timeout) with 16×16 pixel non-blank sampling and automatic fallback to `/usr/sbin/screencapture -l <windowId>`—capturing occluded Chromium/desktop windows without stealing foreground focus.
-   - **Native `AXPress` + State-Diff Verification (`AXSnapshot`)**: Before triggering `kAXPressAction`, snapshots window title, element `AXValue`/`AXEnabled`/`AXFocused`, and subtree text digest, then polls (`80ms` steps up to `0.65s`) to verify real UI state changes and prevent silent false positives on Chromium `AXWebArea` / Electron buttons.
-   - **Background Keyboard Delivery (`CGEvent.postToPid`)**: Uses a `.privateState` `CGEventSource` with `localEventsSuppressionInterval = 0.0` so macOS never freezes the user's real keyboard/mouse input for 250ms.
-   - **Multi-Window & Menu Bar Traversal**: `--scope window|all|menubar` and `menu --path "App>Settings..."` traverse full window lists, modal sheets, and `AXMenuBar` hierarchies (normalizing ASCII `...`, `…`, and macOS CJK `⋯` ellipses).
-2. **Momentary Focus-Steal + Immediate Restore Fallback (`L2`)**:
+1. **Strict Zero-Focus Default (`never`)**:
+   - **Shadowless Background Window Capture (`screencapture -o -l <windowId>`)**: `capture` strips macOS window drop-shadows (`-o`) so captured PNG dimensions match logical `status` window bounds 1:1 (eliminating shadow offset drift in `--boxes` OCR and coordinate math), capturing occluded Chromium/desktop windows without stealing foreground focus.
+   - **Native `AXPress` + State-Diff Verification (`AXSnapshot`)**: Before triggering `kAXPressAction`, snapshots window title, element `AXValue`/`AXEnabled`/`AXFocused`, and subtree text digest, then polls (`80ms` steps up to `0.65s`) to verify real UI state changes and prevent silent false positives.
+   - **Background Keyboard & Scroll Delivery (`CGEventPostToPid`)**: Uses a `.privateState` `CGEventSource` with `localEventsSuppressionInterval = 0.0` for `key`, `click --x/--y`, and `scroll` (`CGEventCreateScrollWheelEvent2`), never locking real user input.
+   - **Non-Intrusive Menu Bar Traversal**: `menu --path "App>Preferences..."` inspects existing `AXChildren` first and only executes `AXPress` on the leaf `AXMenuItem`, avoiding stuck background AppKit dropdown menus.
+2. **Explicit Momentary Focus-Steal + Mandatory Immediate Restore (`--focus fallback`)**:
    - **Concurrency Lock**: Global `flock` at `/tmp/macaxctl.focus.lock` (`5s` timeout, exit `11`) serializes concurrent focus/cursor/clipboard actions.
-   - **Human Input Yielding**: Checks `CGEventSource.secondsSinceLastEventType` (`< 0.8s`) and active modifiers (`Cmd/Shift/Opt/Ctrl`); immediately yields with exit `12` (`USER_ACTIVE`) unless `--force-focus` is passed.
-   - **Top-Window Hit-Test**: Verifies via `CGWindowListCopyWindowInfo` that the target screen point `(x, y)` is owned by the target PID before dispatching `CGEvent` mouse clicks.
-   - **Atomic Snapshot & Signal-Safe Restoration**: Records mouse location, frontmost app PID, exact focused `AXWindow`, and full multi-type `NSPasteboardItem` contents (checking `changeCount` before restoring). Restores cursor (`CGWarpMouseCursorPosition` + `CGAssociateMouseAndMouseCursorPosition(1)`), previous app, and exact window (`kAXRaiseAction`) via `defer`, `SIGINT`/`SIGTERM`/`SIGHUP` handlers, and `/tmp/macaxctl.restore.json` self-healing.
-3. **In-Process Apple Vision OCR + Coordinate Fallback**:
-   - Runs `VNRecognizeTextRequest` (`zh-Hant`, `zh-Hans`, `en-US`, `ja-JP`) natively in-process and converts normalized bounding boxes into macOS logical screen points (`--boxes`, `--ocr-text`, `--fallback-ocr`), respecting browser tab-bar exclusion (`minY >= max(95, winY + 70)`).
+   - **Human Input Yielding (with Self-Restore Grace)**: Checks `CGEventSourceSecondsSinceLastEventType` (`< 0.8s`) and active modifiers (`Cmd/Shift/Opt/Ctrl`), aborting cleanly with exit `12` (`USER_ACTIVE`). Distinguishes `macaxctl`'s own recent `CGWarpMouseCursorPosition` restore (`< 1.5s`, `<= 4px` cursor delta, no key/modifier activity) so sequential `--focus fallback` steps do not self-block while real human input still aborts immediately.
+   - **Top-Window Hit-Test**: Verifies via `CGWindowListCopyWindowInfo` that `(x, y)` is owned by the target PID before dispatching `CGEvent`.
+   - **Mandatory Atomic Snapshot & Signal-Safe Restoration**: Always snapshots cursor location, frontmost app PID, exact focused `AXWindow`, and full multi-type `NSPasteboardItem` contents, and always restores cursor, previous app, and exact window (`kAXRaiseAction`) via `SIGINT`/`SIGTERM`/`SIGHUP` handlers and `/tmp/macaxctl.restore.json` self-healing (no `--no-restore-focus` bypass exists).
+3. **In-Process Apple Vision OCR (`--boxes`, `--ocr-text`, `--fallback-ocr`) & Diagnostics (`doctor`, `scroll`, `--nx/--ny`, Policy Guard)**:
+   - Runs `VNRecognizeTextRequest` (`zh-Hant`, `zh-Hans`, `en-US`, `ja-JP`) natively in-process.
+   - Includes `doctor` preflight, window-relative `--nx/--ny` (`0..1000`), `scroll` (`--dy`, `--dx`, `--repeat`), `--read-only` / `--safety-guard` / `--audit-log` policy controls, and `postState` reporting.
 
 ---
 
 ## Build & Install
 
-Both **Swift** (`macaxctl`) and **zero-crate Rust** (`macaxctl-rs`) editions live in this repository with parity across all 8 subcommands, exit codes, and safety invariants.
-
-| Edition | Source | Dependencies | Binary Size (`x86_64` Release) | Background Capture |
-| :--- | :--- | :--- | :--- | :--- |
-| **Swift** (`macaxctl`) | `Sources/macaxctl/main.swift` | macOS system frameworks only (`swiftc -O`) | `418 KB` | `ScreenCaptureKit` (`SCScreenshotManager`) -> `screencapture -l` fallback |
-| **Rust** (`macaxctl-rs`) | `rust/src/main.rs` | Zero external crates (`std` + macOS system frameworks FFI) | `523 KB` (`opt-level=3, lto=true, strip=true`) | `screencapture -l <windowId>` + in-process `VNRecognizeTextRequest` |
+The default local CLI is the **zero-external-crate pure Rust binary** (`rust/src/main.rs` -> `macaxctl`, `~555 KB` `x86_64` Release with `opt-level=3, lto=true, strip=true`).
 
 ### Requirements
-- macOS 14.0+ (verified on **Intel x86_64 macOS 15.7.3 Sequoia**, Apple Swift 6.2.3 & Rust `1.98.1`)
-- Xcode Command Line Tools (`swiftc`), and optionally Rust (`cargo` / `rustc`) for `macaxctl-rs`
+- macOS 14.0+ (verified on **Intel x86_64 macOS 15.7.3 Sequoia**, Rust `stable-x86_64-apple-darwin`)
+- Rust (`cargo` / `rustc`) and macOS system frameworks (`ApplicationServices`, `AppKit`, `CoreFoundation`, `CoreGraphics`, `Foundation`, `ImageIO`, `Vision`)
 - Accessibility (`AXIsProcessTrusted`) and Screen Recording permissions granted to the invoking terminal/runner
 
-### Quick Build (Builds Swift + Rust automatically when `cargo` is present)
+### Quick Build & Install
 ```bash
 git clone https://github.com/obhasashare2024-namo/macaxctl.git
 cd macaxctl
 ./scripts/build.sh
-# Install to ~/.local/bin/macaxctl (and ~/.local/bin/macaxctl-rs)
+# Installs pure Rust binary to ~/.local/bin/macaxctl
 ./scripts/install.sh
 ```
 
-Or build individually:
+Or build directly with Cargo:
 ```bash
-# Swift via Swift Package Manager
-swift build -c release
-
-# Rust (zero external crates)
 cargo build --release --manifest-path rust/Cargo.toml
 ```
 
@@ -90,32 +85,38 @@ cargo build --release --manifest-path rust/Cargo.toml
 ## CLI Reference
 
 ```text
+macaxctl doctor  [--app <AppName>] [--json]
 macaxctl status  [--app <AppName>] [--all-spaces] [--json]
-macaxctl tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--activate] [--json]
-macaxctl click   (--app <AppName> (--title <text> | --ocr-text <text>) [--contains] [--last] [--index <n>] [--role AXButton,AXLink] [--mode auto|ax|cgevent] [--focus auto|never|always] [--no-restore-focus] [--no-auto-fallback] [--force-focus] [--fallback-ocr] [--expect-appear <t>] [--expect-disappear <t>] [--min-y <px>] [--scope window|all|menubar] | --x <x> --y <y> [--app <AppName>] [--no-restore-focus] [--force-focus]) [--json]
-macaxctl key     --app <AppName> --key <r|enter|esc|...> [--cmd] [--shift] [--opt] [--ctrl] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--json]
-macaxctl paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> [--contains] [--last] [--role AXTextArea,AXTextField,AXButton] | --x <x> --y <y>] [--submit] [--restore-clipboard] [--concealed] [--focus auto|never|always] [--no-restore-focus] [--force-focus] [--json]
-macaxctl menu    --app <AppName> --path "Menu>Item" [--delimiter ">"] [--focus auto|never|always] [--no-restore-focus] [--json]
-macaxctl wait    --app <AppName> (--appear <text> | --disappear <text>) [--role AXButton,AXStaticText,AXLink,AXTextField,AXTextArea] [--scope window|all] [--contains] [--auto-press "Allow,Always Allow"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--activate] [--json]
-macaxctl capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--activate] [--json]
+macaxctl tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--json]
+macaxctl click   (--app <AppName> (--title <text> | --ocr-text <text>) [--focus never|fallback] [--allow-focus-fallback] ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --app <AppName> --x <x> --y <y>) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
+macaxctl key     --app <AppName> --key <name> [--cmd] [--shift] [--opt] [--ctrl] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+                 Supported keys: a..z, 0..9, enter/return, tab, space, backspace/delete, esc, left/right/up/down, home, end, pageup, pagedown, comma(,), period(.), slash(/), minus(-), equal(=)
+macaxctl paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+macaxctl menu    --app <AppName> --path "Menu>Item" [--delimiter ">"] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+macaxctl scroll  --app <AppName> [--dy <-8>] [--dx <0>] [--repeat <1>] [--x <x> --y <y> | --nx <0..1000> --ny <0..1000>] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+macaxctl wait    --app <AppName> (--appear <text> | --disappear <text>) [--role ...] [--scope window|all] [--contains] [--auto-press "Allow,Always Allow"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--json]
+macaxctl capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--json]
 ```
 
 ### Examples
 ```bash
-# Background window capture + Vision OCR (zero focus theft via ScreenCaptureKit)
-macaxctl capture --app "Chromium Farm 001" --ocr --json
+# Shadowless background window capture + Vision OCR (zero focus theft)
+macaxctl capture --app "Chromium Farm 001" --ocr --boxes --json
 
-# Click native or web button: L0 AXPress first -> state-diff verify -> L2 momentary restore fallback
-macaxctl click --app "Chromium Farm 001" --title "Retry" --fallback-ocr --json
+# Strictly zero-focus by default (refuses browser OCR fallback cleanly with exit 4)
+macaxctl click --app "Chromium Farm 001" --ocr-text "Playground" --json
 
-# Strictly zero-focus click (refuses browser HID fallback cleanly with exit 4)
-macaxctl click --app "Chromium Farm 001" --ocr-text "Playground" --focus never --json
+# Explicit fallback: L0 AXPress first -> state-diff verify -> L2 momentary restore fallback
+macaxctl click --app "Telegram" --ocr-text "Advanced" --focus fallback --json
 
-# Background menu navigation across localized/ellipsis variants
-macaxctl menu --app "TextEdit" --path "File>New" --json
+# Background menu navigation (avoids popping open parent menu dropdowns)
+macaxctl menu --app "Telegram" --path "Telegram>Preferences..." --json
+
+# Scroll inside a pane (zero-focus postToPid first, or --focus fallback for Qt/Web)
+macaxctl scroll --app "Telegram" --dy -12 --repeat 6 --x 1280 --y 650 --focus fallback --json
 
 # UTF-8 paste with multi-type clipboard preservation & immediate focus restoration
-macaxctl paste --app "TextEdit" --text "Hello macaxctl 雙軌測試" --restore-clipboard --json
+macaxctl paste --app "TextEdit" --text "Hello macaxctl 雙軌測試" --focus fallback --restore-clipboard --json
 ```
 
 ---
@@ -128,34 +129,20 @@ macaxctl paste --app "TextEdit" --text "Hello macaxctl 雙軌測試" --restore-c
 | `1` | `ERROR` | Invalid CLI arguments or target application not running |
 | `2` | `NOT_FOUND` | Window, AX element, menu item, or OCR text not found |
 | `3` | `PERMISSION_OR_CAPTURE` | Missing Screen Recording permission, `wait` timeout, or capture failure |
-| `4` | `ACTION_FAILED` | Failed to acquire foreground, forbidden by `--focus never`, or blocked by hit-test |
+| `4` | `ACTION_FAILED` | Refused by default zero-focus (`never`), failed to acquire foreground, or blocked by hit-test |
 | `11` | `LOCK_TIMEOUT` | Timed out acquiring `/tmp/macaxctl.focus.lock` |
 | `12` | `USER_ACTIVE` | Aborted politely because user key/mouse activity (`< 0.8s`) or modifier was detected |
 | `13` | `UNCERTAIN` | Action sent with `--no-auto-fallback` but no UI state change observed |
+| `14` | `POLICY_BLOCKED` | Blocked forced-focus flags (`--force-focus`, `--no-restore-focus`, `--focus always`, `--mode cgevent`, `--activate`), `--read-only`, or sensitive bundle protection |
+| `15` | `CONFIRMATION_REQUIRED` | Password field or destructive button requires `--safety-ack <token>` |
 
 ---
 
 ## Real-Machine Verification (Intel x86_64 macOS 15.7.3)
 
-Both **Swift `macaxctl`** and **Rust `macaxctl-rs`** were verified on real desktop/browser applications:
-- **Chromium (`Chromium Farm 001`)**:
-  - Swift `capture --ocr --json` succeeded behind foreground windows via `"method": "sck"` (`ScreenCaptureKit`), keeping `Orca` (`PID 26854`) focused; Rust `capture --ocr --boxes --json` succeeded via `"method": "screencapture"` with in-process `VNRecognizeTextRequest` bounding boxes; both returned identical `8`-item Chromium `AXButton`/`AXLink` trees and rejected `--focus never` browser OCR click cleanly with exit `4`.
-- **Native AppKit (`TextEdit`)**:
-  - Swift & Rust both passed zero-focus L0 `menu "檔案>新增"` / `"檔案>關閉"` (`"method": "axmenu_nofocus"`), L0 `click "刪除"` (`"method": "axpress", "verified": "true"`, `focusRestored: false`), and L1 `key --key q --cmd` (`"method": "postToPid"`); both passed L2 `paste --restore-clipboard` (`"method": "paste_restore"`, `focusRestored: true`, multi-type `pbpaste` intact) and explicit `--mode cgevent` (`"method": "cgevent_restore"`, `focusRestored: true`) restoring foreground focus immediately.
-- **Hybrid Catalyst / Electron (`Muse`)**: Swift `tree --scope all`, `click` sidebar `AXButton` via `AXPress`, and `wait --appear` verified cleanly.
-
----
-
-## Release Checksums (`v1.0.0`)
-
-```text
-5b04717554a09e1d4f3dc32b51315457160a7bc70f9983f52c7f35a2c1549b0b  macaxctl-v1.0.0-macos-x86_64
-da9a369541c11095a5a283dca46ebada01aaa60ebedd671be53d4c84e7b03efc  macaxctl-v1.0.0-macos-x86_64.tar.gz
-293a1da3d7ab8754d2bf04f992418527c13e6e346dd1878bce89732279f6d245  macaxctl-rs-v1.0.0-macos-x86_64
-9c8147090195244361463f0067a427db41d014164b061afa08e5f2c238391a74  macaxctl-rs-v1.0.0-macos-x86_64.tar.gz
-```
-
-See [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt).
+- **Forced-Focus Block & Zero-Focus Default**: `--force-focus`, `--no-restore-focus`, `--focus always`, `--mode cgevent`, and `--activate` all exit cleanly with `14` (`POLICY_BLOCKED`); omitted `--focus` defaults to `never` and refuses browser OCR/paste focus theft with exit `4`.
+- **Telegram Desktop (`Qt`, `PID 93819`)**: Verified `axmenu_nofocus` opening `Telegram>Preferences...` without stuck AppKit dropdowns, `screencapture -o` shadowless 1:1 capture (`2327x1212`), `ocr_restore` entering `Advanced`, `scroll_restore` scrolling inside `Advanced` while restoring `Orca` (`PID 26854`), and `USER_ACTIVE` (`12`) politely yielding during active user input.
+- **Chromium (`Chromium Farm 001..004`)**: Verified `doctor`, shadowless background `capture --ocr --boxes`, and `webllm-farm` (`farm_reauth_macaxctl.js --all-needed --dry-run`) alignment.
 
 ---
 
