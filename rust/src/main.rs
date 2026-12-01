@@ -595,6 +595,34 @@ unsafe fn find_app(name: &str) -> Option<AppInfo> {
     pick
 }
 
+unsafe fn current_frontmost_pid() -> i32 {
+    let ws = msg_id(cls("NSWorkspace"), sel("sharedWorkspace"));
+    let front = msg_id(ws, sel("frontmostApplication"));
+    if front.is_null() {
+        0
+    } else {
+        msg_i32(front, sel("processIdentifier"))
+    }
+}
+
+unsafe fn app_bundle_path(app_obj: Id) -> String {
+    if app_obj.is_null() {
+        return String::new();
+    }
+    let url = msg_id(app_obj, sel("bundleURL"));
+    if url.is_null() {
+        return String::new();
+    }
+    from_nsstring(msg_id(url, sel("path")))
+}
+
+unsafe fn app_bundle_id(app_obj: Id) -> String {
+    if app_obj.is_null() {
+        return String::new();
+    }
+    from_nsstring(msg_id(app_obj, sel("bundleIdentifier")))
+}
+
 unsafe fn frontmost_app() -> Option<(i32, Id, AXUIElementRef)> {
     let ws = msg_id(cls("NSWorkspace"), sel("sharedWorkspace"));
     let front = msg_id(ws, sel("frontmostApplication"));
@@ -782,12 +810,15 @@ static mut SAVED_WIN_AX: AXUIElementRef = ptr::null();
 extern "C" fn signal_restore_handler(sig: c_int) {
     unsafe {
         if SHOULD_RESTORE.swap(false, Ordering::SeqCst) {
-            let pt = CGPoint { x: SAVED_MOUSE_X, y: SAVED_MOUSE_Y };
+            let pt = CGPoint {
+                x: ptr::addr_of!(SAVED_MOUSE_X).read(),
+                y: ptr::addr_of!(SAVED_MOUSE_Y).read(),
+            };
             CGWarpMouseCursorPosition(pt);
             CGAssociateMouseAndMouseCursorPosition(1);
             if !SAVED_APP_OBJ.is_null() && !msg_bool(SAVED_APP_OBJ, sel("isTerminated")) {
                 let f: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
-                f(SAVED_APP_OBJ, sel("activateWithOptions:"), 0);
+                f(SAVED_APP_OBJ, sel("activateWithOptions:"), 2);
                 if !SAVED_WIN_AX.is_null() {
                     ax_raise(SAVED_WIN_AX);
                 }
@@ -865,7 +896,7 @@ unsafe fn heal_stale_restore() {
         let app = f_pid(cls("NSRunningApplication"), sel("runningApplicationWithProcessIdentifier:"), pid);
         if !app.is_null() && !msg_bool(app, sel("isTerminated")) {
             let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
-            f_act(app, sel("activateWithOptions:"), 0);
+            f_act(app, sel("activateWithOptions:"), 2);
         }
     }
 }
@@ -946,20 +977,70 @@ unsafe fn begin_focus_steal(restore_on_end: bool) {
 unsafe fn finish_focus_steal() -> bool {
     thread::sleep(Duration::from_millis(80));
     let mut restored = false;
+    let saved_pid = SAVED_PID.load(Ordering::SeqCst);
+    let (mx, my) = (ptr::addr_of!(SAVED_MOUSE_X).read(), ptr::addr_of!(SAVED_MOUSE_Y).read());
     if SHOULD_RESTORE.swap(false, Ordering::SeqCst) {
-        CGWarpMouseCursorPosition(CGPoint {
-            x: SAVED_MOUSE_X,
-            y: SAVED_MOUSE_Y,
-        });
+        CGWarpMouseCursorPosition(CGPoint { x: mx, y: my });
         CGAssociateMouseAndMouseCursorPosition(1);
-        if !SAVED_APP_OBJ.is_null() && !msg_bool(SAVED_APP_OBJ, sel("isTerminated")) {
+        if saved_pid > 0 && !SAVED_APP_OBJ.is_null() && !msg_bool(SAVED_APP_OBJ, sel("isTerminated")) {
+            let ax_saved = AXUIElementCreateApplication(saved_pid);
+            let k_front = cfstr("AXFrontmost");
+            AXUIElementSetAttributeValue(ax_saved, k_front, kCFBooleanTrue);
+            CFRelease(k_front);
+
             let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
-            f_act(SAVED_APP_OBJ, sel("activateWithOptions:"), 0);
+            f_act(SAVED_APP_OBJ, sel("activateWithOptions:"), 2);
             if !SAVED_WIN_AX.is_null() {
+                let km = cfstr("AXMain");
+                AXUIElementSetAttributeValue(SAVED_WIN_AX, km, kCFBooleanTrue);
+                CFRelease(km);
                 ax_raise(SAVED_WIN_AX);
             }
-            pump_runloop(0.08);
-            restored = true;
+
+            let wait1 = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < wait1 {
+                if current_frontmost_pid() == saved_pid {
+                    restored = true;
+                    break;
+                }
+                pump_runloop(0.04);
+            }
+
+            if !restored {
+                let bpath = app_bundle_path(SAVED_APP_OBJ);
+                let bid = app_bundle_id(SAVED_APP_OBJ);
+                if !bpath.is_empty() {
+                    let _ = Command::new("/usr/bin/open").arg("-a").arg(&bpath).status();
+                } else if !bid.is_empty() {
+                    let _ = Command::new("/usr/bin/open").arg("-b").arg(&bid).status();
+                }
+                f_act(SAVED_APP_OBJ, sel("activateWithOptions:"), 2);
+                let wait2 = Instant::now() + Duration::from_millis(1000);
+                while Instant::now() < wait2 {
+                    if current_frontmost_pid() == saved_pid {
+                        restored = true;
+                        break;
+                    }
+                    pump_runloop(0.04);
+                }
+            }
+
+            if restored {
+                if !SAVED_WIN_AX.is_null() {
+                    let km = cfstr("AXMain");
+                    AXUIElementSetAttributeValue(SAVED_WIN_AX, km, kCFBooleanTrue);
+                    CFRelease(km);
+                    ax_raise(SAVED_WIN_AX);
+                }
+                pump_runloop(0.05);
+            } else {
+                eprintln!(
+                    "WARNING: 焦點未能確實歸還至原前景 App (expectedPid={}, actualPid={})",
+                    saved_pid,
+                    current_frontmost_pid()
+                );
+            }
+            CFRelease(ax_saved);
         }
     }
     if !SAVED_APP_OBJ.is_null() {
@@ -971,7 +1052,6 @@ unsafe fn finish_focus_steal() -> bool {
         SAVED_WIN_AX = ptr::null();
     }
     SAVED_PID.store(0, Ordering::SeqCst);
-    let (mx, my) = (ptr::addr_of!(SAVED_MOUSE_X).read(), ptr::addr_of!(SAVED_MOUSE_Y).read());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let _ = fs::write(LAST_SELF_HID_PATH, format!("{:.3},{:.1},{:.1}", now, mx, my));
     let _ = fs::set_permissions(LAST_SELF_HID_PATH, fs::Permissions::from_mode(0o600));
@@ -983,7 +1063,7 @@ unsafe fn finish_focus_steal() -> bool {
 unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_front: bool) -> bool {
     let on_space = !visible_main_windows(&app.localized_name).is_empty();
     let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
-    f_act(app.obj, sel("activateWithOptions:"), 0);
+    f_act(app.obj, sel("activateWithOptions:"), 2);
     let wins = ax_children(ax_app, "AXWindows");
     if let Some(&w) = wins.first() {
         let km = cfstr("AXMain");
@@ -1007,7 +1087,7 @@ unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_
 
     if !app.bundle_path.is_empty() {
         let _ = Command::new("/usr/bin/open").arg("-a").arg(&app.bundle_path).status();
-        f_act(app.obj, sel("activateWithOptions:"), 0);
+        f_act(app.obj, sel("activateWithOptions:"), 2);
         let wins2 = ax_children(ax_app, "AXWindows");
         if let Some(&w) = wins2.first() {
             ax_raise(w);
