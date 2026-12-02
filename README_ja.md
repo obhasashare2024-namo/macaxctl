@@ -2,12 +2,12 @@
 
 **外部依存ゼロ・純 Rust 単一バイナリの macOS UI 自動化 ＆ ローカル Vision OCR CLI（厳格 Zero-Focus デフォルト ＋ 明示 fallback 瞬間フォーカス復帰）**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-blue.svg)](packages/)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-blue.svg)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20%7C%2015%20Sequoia%20(Intel%20x86__64)-lightgrey.svg)](scripts/build.sh)
 [![Frameworks](https://img.shields.io/badge/API-AXUIElement%20%7C%20CoreGraphics%20%7C%20Vision-blueviolet.svg)](rust/src/main.rs)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 リリース資産](packages/) | [🤖 Agent スキル](skills/macaxctl/SKILL.md)
+[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 リリース (v1.1.0)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0) | [📂 リリース資産](packages/) | [🤖 Agent スキル](skills/macaxctl/SKILL.md)
 
 ---
 
@@ -106,6 +106,18 @@ macaxctl menu --app "Telegram" --path "Telegram>Preferences..." --json
 | `13` | `UNCERTAIN` | `--no-auto-fallback` 有効時に状態変化を検出できず中断 |
 | `14` | `POLICY_BLOCKED` | 強制フォーカス禁止フラグ（`--force-focus` 等）・`--read-only`・保護バンドルによる遮断 |
 | `15` | `CONFIRMATION_REQUIRED` | パスワード欄や破壊的操作に `--safety-ack <token>` が必要 |
+
+---
+
+### 🔐 `v1.1.0` リリースチェックサム（SHA256SUMS）
+
+`v1.1.0` では RAII `FocusGuard`、シグナル安全な復元、`frontmostPid` ポーリング検証、`CFGetTypeID` 型ガード、`--read-only` / `--deny-bundle` / `--allow-bundle` / `--full` 画面保護を強化しています。
+
+```text
+813870301f5b694cbe13a2fa3584234972ff4d19abe9cd5cf92f4b9a01e06408  macaxctl-rs-v1.1.0-macos-x86_64        (581,280 bytes)
+bd805fb2976e147d9c08eb9ff4ff861ceeee0bf9bf3332531331e469bb7e14fa  macaxctl-rs-v1.1.0-macos-x86_64.tar.gz (299,954 bytes)
+```
+完全な一覧は [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt) をご参照ください。
 
 ---
 

@@ -2,12 +2,12 @@
 
 **零遠端依賴、純 Rust 單一原生二進制的 macOS UI 自動化與本地 Vision OCR 命令列工具（預設嚴格非奪焦 ＋ 顯式 fallback 瞬間奪焦即時歸還雙軌架構）**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-blue.svg)](packages/)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-blue.svg)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20%7C%2015%20Sequoia%20(Intel%20x86__64)-lightgrey.svg)](scripts/build.sh)
 [![Frameworks](https://img.shields.io/badge/API-AXUIElement%20%7C%20CoreGraphics%20%7C%20Vision-blueviolet.svg)](rust/src/main.rs)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 發行套件](packages/) | [🤖 Agent 技能檔](skills/macaxctl/SKILL.md)
+[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 線上發行 (v1.1.0)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0) | [📂 發行套件](packages/) | [🤖 Agent 技能檔](skills/macaxctl/SKILL.md)
 
 ---
 
@@ -118,11 +118,21 @@ macaxctl paste --app "TextEdit" --text "你好 macaxctl 雙軌測試" --focus fa
 
 ---
 
-### 📊 Intel `x86_64` macOS 15.7.3 實機驗證記錄
+### 📊 Intel `x86_64` macOS 15.7.3 實機驗證記錄（`v1.1.0`）
 
-- **禁用強制奪焦與預設非奪焦門禁**：`--force-focus`、`--no-restore-focus`、`--focus always`、`--mode cgevent`、`--activate` 全部正確攔截回傳 `Exit 14`；未指定 `--focus` 時瀏覽器 OCR 點擊與前景 `paste` 均拒絕奪焦回傳 `Exit 4`。
-- **Telegram Desktop（Qt，`PID 93819`）**：驗證 `menu "Telegram>Preferences..."` 全背景無殘留選單開啟、`capture -o` 無陰影 1:1 截圖（`2327x1212`）、`--focus fallback` 進入 `Advanced` 與捲動並立刻將焦點歸還 `Orca`（`PID 26854`），以及使用者操作時正確觸發 `Exit 12` 主動避讓。
-- **Chromium（`Chromium Farm 001..004`）**：驗證 `doctor`、去陰影背景 `capture --ocr --boxes` 與 `webllm-farm` 登入救援整合通過。
+- **禁用強制奪焦與策略門禁（`Exit 14`）**：`--force-focus`、`--no-restore-focus`、`--focus always`、`--mode cgevent`、`--activate` 全部正確攔截回傳 `Exit 14`；`scroll` 與 `wait --auto-press` 受 `--read-only` 保護；`--deny-bundle` 優先於 `--allow-bundle` 且白名單以 `.` 邊界比對；`capture --full/--bounds` 偵測螢幕可見敏感視窗即阻斷；畸形 `--x/--y` 回傳 `Exit 1`。
+- **RAII `FocusGuard` 與焦點歸還輪詢驗證**：全面加入 `CFGetTypeID` 型別防護、async-signal-safe 還原與真實 `frontmostPid` 輪詢驗證後才回報 `focusRestored: true`。
+- **Telegram Desktop（Qt）＆ Chromium（`Chromium Farm 001..004`）**：實測 `scroll --focus fallback` 正確捲動並將前景歸還 `Orca`（`focusRestored: true`）、`key --key esc` 純背景 `postToPid`（`focusRestored: false`）、去陰影背景 `capture -o --ocr --boxes` 與 `webllm-farm`（`farm_reauth_macaxctl.js`）整合通過。
+
+---
+
+### 🔐 `v1.1.0` 二進位檔校驗碼（SHA256SUMS）
+
+```text
+813870301f5b694cbe13a2fa3584234972ff4d19abe9cd5cf92f4b9a01e06408  macaxctl-rs-v1.1.0-macos-x86_64        (581,280 bytes)
+bd805fb2976e147d9c08eb9ff4ff861ceeee0bf9bf3332531331e469bb7e14fa  macaxctl-rs-v1.1.0-macos-x86_64.tar.gz (299,954 bytes)
+```
+完整清單見 [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt)。
 
 ---
 

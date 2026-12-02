@@ -2,12 +2,12 @@
 
 **Zero-Dependency Single-Binary Pure Rust macOS UI Automation & Local Vision OCR CLI (`Strict Zero-Focus Default + Explicit Momentary Restore-Focus Fallback`)**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-blue.svg)](packages/)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-blue.svg)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20%7C%2015%20Sequoia%20(Intel%20x86__64)-lightgrey.svg)](scripts/build.sh)
 [![Frameworks](https://img.shields.io/badge/API-AXUIElement%20%7C%20CoreGraphics%20%7C%20Vision-blueviolet.svg)](rust/src/main.rs)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 Release Packages](packages/) | [🤖 Agent Skill](skills/macaxctl/SKILL.md)
+[🇺🇸 English](README.md) | [🇹🇼 繁體中文](README_zh.md) | [🇯🇵 日本語](README_ja.md) | [📦 Releases (v1.1.0)](https://github.com/obhasashare2024-namo/macaxctl/releases/tag/v1.1.0) | [📂 Packages](packages/) | [🤖 Agent Skill](skills/macaxctl/SKILL.md)
 
 ---
 
@@ -138,11 +138,21 @@ macaxctl paste --app "TextEdit" --text "Hello macaxctl 雙軌測試" --focus fal
 
 ---
 
-## Real-Machine Verification (Intel x86_64 macOS 15.7.3)
+## Real-Machine Verification (`v1.1.0`, Intel `x86_64` macOS 15.7.3)
 
-- **Forced-Focus Block & Zero-Focus Default**: `--force-focus`, `--no-restore-focus`, `--focus always`, `--mode cgevent`, and `--activate` all exit cleanly with `14` (`POLICY_BLOCKED`); omitted `--focus` defaults to `never` and refuses browser OCR/paste focus theft with exit `4`.
-- **Telegram Desktop (`Qt`, `PID 93819`)**: Verified `axmenu_nofocus` opening `Telegram>Preferences...` without stuck AppKit dropdowns, `screencapture -o` shadowless 1:1 capture (`2327x1212`), `ocr_restore` entering `Advanced`, `scroll_restore` scrolling inside `Advanced` while restoring `Orca` (`PID 26854`), and `USER_ACTIVE` (`12`) politely yielding during active user input.
-- **Chromium (`Chromium Farm 001..004`)**: Verified `doctor`, shadowless background `capture --ocr --boxes`, and `webllm-farm` (`farm_reauth_macaxctl.js --all-needed --dry-run`) alignment.
+- **Forced-Focus Block & Policy Hardening (`Exit 14`)**: `--force-focus`, `--no-restore-focus`, `--focus always`, `--mode cgevent`, and `--activate` all exit with `14` (`POLICY_BLOCKED`); `scroll` and `wait --auto-press` respect `--read-only`; `--deny-bundle` overrides `--allow-bundle` while `--allow-bundle` enforces `.`-boundary allowlisting; `capture --full/--bounds` scans visible windows and blocks sensitive bundles; malformed `--x/--y` returns `Exit 1`.
+- **RAII FocusGuard & Poll-Verified Restoration**: Restores cursor position, prior foreground app, and prior window with async-signal-safe `SIGINT`/`SIGTERM`/`SIGHUP` handling and polls `frontmostPid` before reporting `focusRestored: true`.
+- **Telegram Desktop (`Qt`) & Chromium (`Chromium Farm 001..004`)**: Verified `scroll --focus fallback` restoring foreground to `Orca` (`focusRestored: true`), `key --key esc` via zero-focus `postToPid` (`focusRestored: false`), shadowless 1:1 `capture -o --ocr --boxes`, and `webllm-farm` (`farm_reauth_macaxctl.js`) alignment.
+
+---
+
+## Release Checksums (`v1.1.0`)
+
+```text
+813870301f5b694cbe13a2fa3584234972ff4d19abe9cd5cf92f4b9a01e06408  macaxctl-rs-v1.1.0-macos-x86_64        (581,280 bytes)
+bd805fb2976e147d9c08eb9ff4ff861ceeee0bf9bf3332531331e469bb7e14fa  macaxctl-rs-v1.1.0-macos-x86_64.tar.gz (299,954 bytes)
+```
+See full list in [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt).
 
 ---
 

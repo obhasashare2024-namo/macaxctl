@@ -21,16 +21,17 @@ description: macOS Intel x86_64 原生「零遠端 LLM」Zero-Focus 優先 + 瞬
 | **加上 `--no-auto-fallback`** | 允許 | 允許 | 禁止自動升級（若 L0/L1 無可觀測變化則回 exit `13`，防非冪等按鈕連按） | 同左 |
 
 ### 防誤擊與現場還原安全護欄
-1. **全域互斥鎖**：使用 `flock`（`/tmp/macaxctl.focus.lock`，5 秒逾時 exit `11`）串行化會動用前景、游標或剪貼簿的操作。
-2. **人工操作避讓**：奪焦前固定檢查 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, ...)`（< `0.8s`）或按住 `Cmd/Shift/Opt/Ctrl`，偵測到使用者操作中直接中止（exit `12`），無法覆寫。
-3. **座標 Hit-Test**：送出滑鼠 `CGEvent` 前以 `CGWindowListCopyWindowInfo` 驗證座標最上層視窗 PID 屬於目標 App，避免誤點遮擋視窗。
-4. **不可關閉的完整還原（`defer` + `SIGINT/SIGTERM/SIGHUP` + 狀態檔自癒）**：依序還原鼠標位置（`CGWarpMouseCursorPosition` + `CGAssociateMouseAndMouseCursorPosition(1)`）、原前景 App 與原本那個視窗（`kAXRaiseAction`）、以及完整多型別剪貼簿（比對 `changeCount` 防覆寫使用者新複製內容）。
+1. **全域互斥鎖**：使用 `flock`（`/tmp/macaxctl.focus.lock`，5 秒逾時 exit `11`；即使 `timeout <= 0` 仍至少測鎖一次）串行化會動用前景、游標或剪貼簿的操作。
+2. **人工操作避讓**：奪焦前固定檢查 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, ...)`（< `0.8s`，包含左右鍵拖曳 `LEFT/RIGHT_MOUSE_DRAGGED`）或按住 `Cmd/Shift/Opt/Ctrl`，偵測到使用者操作中直接中止（exit `12`），無法覆寫。
+3. **座標 Hit-Test 與輸入驗證**：`click`、`scroll`、`paste` 在奪焦送出 `CGEvent` 前以 `CGWindowListCopyWindowInfo` 驗證座標最上層視窗 PID 屬於目標 App；無效 `--x`/`--y` 直接回傳 exit `1`；`scroll` 與 `wait --auto-press` 同受 `--read-only` / `--deny-actions` 管控。
+4. **策略與截圖隱私門禁**：`--deny-bundle`（含 Keychain/1Password/Bitwarden）永遠優先於 `--allow-bundle`；若顯式指定 `--allow-bundle` 則依 `.` 邊界執行嚴格白名單（exit `14`）。`capture --full` / `--bounds` 會掃描螢幕可見視窗，含敏感 Bundle 即阻斷（exit `14`）。
+5. **RAII + 非同步信號安全還原（`FocusGuard` + `SIGINT/SIGTERM/SIGHUP` + `/tmp/macaxctl.restore.json`）**：任何早退或異常皆依序還原鼠標位置（`CGWarpMouseCursorPosition` + `CGAssociateMouseAndMouseCursorPosition(1)`）、原前景 App 與原本那個視窗（`kAXRaiseAction` 并輪詢驗證真實 `frontmostPid`）、以及完整多型別剪貼簿（比對 `changeCount`）。
 
 ---
 
 ## 二、隨附原生 CLI 工具：`scripts/macaxctl`（純 Rust 唯一本機版）
 
-- **唯一本機二進制**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，零第三方 crate，由純 Rust `rust/src/main.rs` 透過系統框架 FFI 編譯為單檔 `Mach-O 64-bit executable x86_64`，支援 `doctor`、`--nx/--ny`、三態安全門禁、`--intent`/`--audit-log` 與 `postState` 回執）。
+- **唯一本機二進制**：`/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`（已同步連結至 `~/.local/bin/macaxctl`，零第三方 crate，由純 Rust `rust/src/main.rs` v1.1.0 透過系統框架 FFI 編譯為單檔 `Mach-O 64-bit executable x86_64`，支援 `doctor`、`scroll`、`--nx/--ny`、三態安全門禁、`--intent`/`--audit-log` 與 `postState` 回執）。
 
 ### 常用指令速查
 
@@ -94,7 +95,7 @@ MACAXCTL="/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/
 - 核心救援腳本：[`farm_reauth_macaxctl.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_reauth_macaxctl.js)（呼叫 `/Volumes/disk1/data_namobuddha/.gemini/config/skills/macaxctl/scripts/macaxctl`）
 - 守護與技能說明：[`farm_slave_guardian.js`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/scripts/farm_slave_guardian.js) 與 [`webllm-farm/SKILL.md`](file:///Volumes/disk1/webllmfarm/skills/webllm-farm/SKILL.md)
 - **雙輪對齊策略（已落地於 `farm_reauth_macaxctl.js`）**：
-  1. `clickAny` 第一輪採預設無焦點背景點擊（`--focus never`）；全部候選失敗後，第二輪改帶 `--focus fallback --fallback-ocr` 允許先無焦點嘗試、失敗才瞬間奪焦並強制立即歸還原焦點。
+  1. `clickAny` 第一輪採預設無焦點背景點擊（`--focus never`）；僅當外層明確帶入 `--allow-fallback` 時，第二輪才改帶 `--focus fallback --fallback-ocr` 允許先無焦點嘗試、失敗才瞬間奪焦並強制立即歸還原焦點。
   2. `capture --ocr --json --out` 維持 `{ ok, windowId, path, ocr }` 相容欄位（外加 `method: "sck"|"screencapture"`）。
   3. 瀏覽器實例（`Chromium Farm 001..00x`）未傳 `--min-y` 時依視窗上緣自動對齊分頁列過濾（`max(95, winY + 70)`），且以嚴格 Bundle ID／名稱比對取代危險子字串，避免誤判。
   4. **建議瀏覽器啟動參數**：建議為 Farm Chromium 實例保留 `--disable-backgrounding-occluded-windows` 與 `--disable-renderer-backgrounding`，避免視窗被遮擋時 SCK 抓到暫停合成的舊幀。
