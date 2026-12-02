@@ -115,6 +115,8 @@ extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFBooleanGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
     fn CFBooleanGetValue(b: CFBooleanRef) -> Boolean;
     fn CFStringCreateWithCString(alloc: CFAllocatorRef, c_str: *const c_char, enc: u32) -> CFStringRef;
     fn CFStringGetCString(the_string: CFStringRef, buffer: *mut c_char, buffer_size: c_long, enc: u32) -> Boolean;
@@ -129,9 +131,11 @@ extern "C" {
     fn AXIsProcessTrusted() -> Boolean;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: c_float) -> AXError;
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> Boolean;
 
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
@@ -163,6 +167,7 @@ extern "C" {
 
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn unlink(path: *const c_char) -> c_int;
     fn flock(fd: c_int, operation: c_int) -> c_int;
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> *const c_void;
     fn _exit(status: c_int) -> !;
@@ -319,7 +324,7 @@ unsafe fn cfdict_i32(dict: CFDictionaryRef, key: &str) -> i32 {
     let k = cfstr(key);
     let v = CFDictionaryGetValue(dict, k);
     CFRelease(k);
-    if v.is_null() {
+    if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
         return 0;
     }
     let mut out: i32 = 0;
@@ -331,7 +336,7 @@ unsafe fn cfdict_f64(dict: CFDictionaryRef, key: &str) -> f64 {
     let k = cfstr(key);
     let v = CFDictionaryGetValue(dict, k);
     CFRelease(k);
-    if v.is_null() {
+    if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
         return 0.0;
     }
     let mut out: f64 = 0.0;
@@ -377,11 +382,15 @@ unsafe fn ax_rect(el: AXUIElementRef) -> CGRect {
     let mut pt = CGPoint::default();
     let mut sz = CGSize::default();
     if let Some(pv) = ax_attr(el, "AXPosition") {
-        AXValueGetValue(pv, K_AX_VALUE_CGPOINT_TYPE, &mut pt as *mut CGPoint as *mut c_void);
+        if CFGetTypeID(pv) == AXValueGetTypeID() {
+            AXValueGetValue(pv, K_AX_VALUE_CGPOINT_TYPE, &mut pt as *mut CGPoint as *mut c_void);
+        }
         CFRelease(pv);
     }
     if let Some(sv) = ax_attr(el, "AXSize") {
-        AXValueGetValue(sv, K_AX_VALUE_CGSIZE_TYPE, &mut sz as *mut CGSize as *mut c_void);
+        if CFGetTypeID(sv) == AXValueGetTypeID() {
+            AXValueGetValue(sv, K_AX_VALUE_CGSIZE_TYPE, &mut sz as *mut CGSize as *mut c_void);
+        }
         CFRelease(sv);
     }
     CGRect { origin: pt, size: sz }
@@ -391,7 +400,15 @@ unsafe fn ax_children(el: AXUIElementRef, attr: &str) -> Vec<AXUIElementRef> {
     let Some(arr) = ax_attr(el, attr) else {
         return Vec::new();
     };
+    if CFGetTypeID(arr) != CFArrayGetTypeID() {
+        CFRelease(arr);
+        return Vec::new();
+    }
     let n = CFArrayGetCount(arr);
+    if n <= 0 {
+        CFRelease(arr);
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(n as usize);
     for i in 0..n {
         let item = CFArrayGetValueAtIndex(arr, i);
@@ -588,7 +605,7 @@ unsafe fn find_app(name: &str) -> Option<AppInfo> {
         .or_else(|| apps.first())
         .cloned();
     for a in apps {
-        if pick.as_ref().map(|p| p.pid) != Some(a.pid) {
+        if pick.as_ref().map(|p| p.obj) != Some(a.obj) {
             CFRelease(a.obj);
         }
     }
@@ -638,11 +655,17 @@ unsafe fn frontmost_app() -> Option<(i32, Id, AXUIElementRef)> {
 }
 
 unsafe fn pump_runloop(sec: f64) {
+    let start = Instant::now();
     let rl = msg_id(cls("NSRunLoop"), sel("mainRunLoop"));
     let f_date: unsafe extern "C" fn(Id, Sel, f64) -> Id = mem::transmute(objc_msgSend as *const c_void);
     let dt = f_date(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), sec);
     let f_run: unsafe extern "C" fn(Id, Sel, Id) = mem::transmute(objc_msgSend as *const c_void);
     f_run(rl, sel("runUntilDate:"), dt);
+    if let Some(rem) = Duration::from_secs_f64(sec.max(0.0)).checked_sub(start.elapsed()) {
+        if !rem.is_zero() {
+            thread::sleep(rem);
+        }
+    }
 }
 
 unsafe fn list_visible_windows(app_filter: Option<&str>, on_screen_only: bool) -> Vec<WinInfo> {
@@ -795,35 +818,54 @@ unsafe fn hit_test_top_pid(x: f64, y: f64) -> Option<i32> {
 
 // MARK: - Focus Session Guard (flock + idle check + signal-safe restore)
 
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+
 const FOCUS_LOCK_PATH: &str = "/tmp/macaxctl.focus.lock";
 const RESTORE_STATE_PATH: &str = "/tmp/macaxctl.restore.json";
+const RESTORE_STATE_CSTR: &[u8] = b"/tmp/macaxctl.restore.json\0";
 const LAST_SELF_HID_PATH: &str = "/tmp/macaxctl.self_hid";
 
 static LOCK_FD: AtomicI32 = AtomicI32::new(-1);
 static SAVED_PID: AtomicI32 = AtomicI32::new(0);
 static SHOULD_RESTORE: AtomicBool = AtomicBool::new(false);
+static SAVED_MOUSE_VALID: AtomicBool = AtomicBool::new(false);
 static mut SAVED_MOUSE_X: f64 = 0.0;
 static mut SAVED_MOUSE_Y: f64 = 0.0;
 static mut SAVED_APP_OBJ: Id = ptr::null_mut();
 static mut SAVED_WIN_AX: AXUIElementRef = ptr::null();
 
+struct FocusGuard {
+    active: bool,
+}
+
+impl FocusGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+    unsafe fn finish(mut self) -> bool {
+        self.active = false;
+        finish_focus_steal()
+    }
+}
+
+impl Drop for FocusGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe {
+                let _ = finish_focus_steal();
+            }
+        }
+    }
+}
+
+// Strict async-signal-safe handler only: never call malloc/ObjC/CF/CG inside signal context.
+// If SHOULD_RESTORE is still armed, preserve RESTORE_STATE_PATH so the next invocation heals cleanly.
 extern "C" fn signal_restore_handler(sig: c_int) {
     unsafe {
-        if SHOULD_RESTORE.swap(false, Ordering::SeqCst) {
-            let pt = CGPoint {
-                x: ptr::addr_of!(SAVED_MOUSE_X).read(),
-                y: ptr::addr_of!(SAVED_MOUSE_Y).read(),
-            };
-            CGWarpMouseCursorPosition(pt);
-            CGAssociateMouseAndMouseCursorPosition(1);
-            if !SAVED_APP_OBJ.is_null() && !msg_bool(SAVED_APP_OBJ, sel("isTerminated")) {
-                let f: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
-                f(SAVED_APP_OBJ, sel("activateWithOptions:"), 2);
-                if !SAVED_WIN_AX.is_null() {
-                    ax_raise(SAVED_WIN_AX);
-                }
-            }
-            let _ = fs::remove_file(RESTORE_STATE_PATH);
+        if !SHOULD_RESTORE.load(Ordering::Acquire) {
+            unlink(RESTORE_STATE_CSTR.as_ptr() as *const c_char);
         }
         let fd = LOCK_FD.swap(-1, Ordering::SeqCst);
         if fd >= 0 {
@@ -843,8 +885,8 @@ unsafe fn acquire_focus_lock(timeout_sec: f64) -> bool {
     if fd < 0 {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec);
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec.max(0.0));
+    loop {
         if flock(fd, LOCK_EX | LOCK_NB) == 0 {
             LOCK_FD.store(fd, Ordering::SeqCst);
             signal(SIGINT, signal_restore_handler);
@@ -852,6 +894,9 @@ unsafe fn acquire_focus_lock(timeout_sec: f64) -> bool {
             signal(SIGHUP, signal_restore_handler);
             heal_stale_restore();
             return true;
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -874,8 +919,8 @@ unsafe fn heal_stale_restore() {
     let _ = fs::remove_file(RESTORE_STATE_PATH);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let mut pid: i32 = 0;
-    let mut mx: f64 = 0.0;
-    let mut my: f64 = 0.0;
+    let mut mx: f64 = f64::NAN;
+    let mut my: f64 = f64::NAN;
     let mut ts: f64 = 0.0;
     for part in txt.trim_matches(|c| c == '{' || c == '}').split(',') {
         let mut kv = part.splitn(2, ':');
@@ -883,15 +928,18 @@ unsafe fn heal_stale_restore() {
         let v = kv.next().unwrap_or("").trim();
         match k {
             "pid" => pid = v.parse().unwrap_or(0),
-            "mouseX" => mx = v.parse().unwrap_or(0.0),
-            "mouseY" => my = v.parse().unwrap_or(0.0),
+            "mouseX" => mx = v.parse().unwrap_or(f64::NAN),
+            "mouseY" => my = v.parse().unwrap_or(f64::NAN),
             "createdAt" => ts = v.parse().unwrap_or(0.0),
             _ => {}
         }
     }
-    if pid > 0 && (now - ts) < 30.0 {
-        CGWarpMouseCursorPosition(CGPoint { x: mx, y: my });
-        CGAssociateMouseAndMouseCursorPosition(1);
+    let age = now - ts;
+    if pid > 0 && age >= 0.0 && age < 30.0 {
+        if mx.is_finite() && my.is_finite() && (-16384.0..=32768.0).contains(&mx) && (-16384.0..=32768.0).contains(&my) {
+            CGWarpMouseCursorPosition(CGPoint { x: mx, y: my });
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
         let f_pid: unsafe extern "C" fn(Id, Sel, i32) -> Id = mem::transmute(objc_msgSend as *const c_void);
         let app = f_pid(cls("NSRunningApplication"), sel("runningApplicationWithProcessIdentifier:"), pid);
         if !app.is_null() && !msg_bool(app, sel("isTerminated")) {
@@ -918,6 +966,8 @@ unsafe fn check_user_idle(min_idle_sec: f64) -> bool {
         K_CG_EVENT_MOUSE_MOVED,
         K_CG_EVENT_LEFT_MOUSE_DOWN,
         K_CG_EVENT_RIGHT_MOUSE_DOWN,
+        K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+        K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
         K_CG_EVENT_SCROLL_WHEEL,
     ];
     let min_ptr = ptr_evs
@@ -925,7 +975,20 @@ unsafe fn check_user_idle(min_idle_sec: f64) -> bool {
         .map(|&e| CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, e))
         .fold(999.0_f64, f64::min);
     if min_ptr < min_idle_sec {
-        // 若剛結束本工具自身的瞬間奪焦歸還 (< 1.5s) 且游標未離開歸還座標超過 4px，不將自身合成歸還誤判為使用者滑鼠操作
+        // 僅當本工具剛實際執行過游標歸還（< 1.5s）且只有純 MOUSE_MOVED（非點擊/拖曳/滾輪）未移開 4px 時才豁免
+        let click_or_scroll = [
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+            K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+            K_CG_EVENT_SCROLL_WHEEL,
+        ]
+        .iter()
+        .map(|&e| CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, e))
+        .fold(999.0_f64, f64::min);
+        if click_or_scroll < min_idle_sec {
+            return false;
+        }
         if let Ok(txt) = fs::read_to_string(LAST_SELF_HID_PATH) {
             let parts: Vec<&str> = txt.trim().split(',').collect();
             if parts.len() == 3 {
@@ -951,12 +1014,25 @@ unsafe fn check_user_idle(min_idle_sec: f64) -> bool {
 }
 
 unsafe fn begin_focus_steal(restore_on_end: bool) {
-    SHOULD_RESTORE.store(restore_on_end, Ordering::SeqCst);
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !SAVED_APP_OBJ.is_null() {
+        CFRelease(SAVED_APP_OBJ);
+        SAVED_APP_OBJ = ptr::null_mut();
+    }
+    if !SAVED_WIN_AX.is_null() {
+        CFRelease(SAVED_WIN_AX);
+        SAVED_WIN_AX = ptr::null();
+    }
+    SAVED_PID.store(0, Ordering::SeqCst);
+    SAVED_MOUSE_VALID.store(false, Ordering::SeqCst);
+
     let ev = CGEventCreate(ptr::null_mut());
     if !ev.is_null() {
         let loc = CGEventGetLocation(ev);
         SAVED_MOUSE_X = loc.x;
         SAVED_MOUSE_Y = loc.y;
+        SAVED_MOUSE_VALID.store(loc.x.is_finite() && loc.y.is_finite(), Ordering::SeqCst);
         CFRelease(ev);
     }
     if let Some((pid, app, fw)) = frontmost_app() {
@@ -969,24 +1045,32 @@ unsafe fn begin_focus_steal(restore_on_end: bool) {
             "{{\"pid\":{},\"mouseX\":{},\"mouseY\":{},\"createdAt\":{}}}",
             pid, mx, my, now
         );
-        let _ = fs::write(RESTORE_STATE_PATH, json);
-        let _ = fs::set_permissions(RESTORE_STATE_PATH, fs::Permissions::from_mode(0o600));
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(RESTORE_STATE_PATH) {
+            let _ = f.write_all(json.as_bytes());
+        }
     }
+    SHOULD_RESTORE.store(restore_on_end, Ordering::Release);
 }
 
 unsafe fn finish_focus_steal() -> bool {
-    thread::sleep(Duration::from_millis(80));
     let mut restored = false;
+    let should_restore = SHOULD_RESTORE.swap(false, Ordering::AcqRel);
+    let mouse_valid = SAVED_MOUSE_VALID.swap(false, Ordering::SeqCst);
     let saved_pid = SAVED_PID.load(Ordering::SeqCst);
     let (mx, my) = (ptr::addr_of!(SAVED_MOUSE_X).read(), ptr::addr_of!(SAVED_MOUSE_Y).read());
-    if SHOULD_RESTORE.swap(false, Ordering::SeqCst) {
-        CGWarpMouseCursorPosition(CGPoint { x: mx, y: my });
-        CGAssociateMouseAndMouseCursorPosition(1);
+    if should_restore {
+        thread::sleep(Duration::from_millis(80));
+        if mouse_valid {
+            CGWarpMouseCursorPosition(CGPoint { x: mx, y: my });
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
         if saved_pid > 0 && !SAVED_APP_OBJ.is_null() && !msg_bool(SAVED_APP_OBJ, sel("isTerminated")) {
             let ax_saved = AXUIElementCreateApplication(saved_pid);
-            let k_front = cfstr("AXFrontmost");
-            AXUIElementSetAttributeValue(ax_saved, k_front, kCFBooleanTrue);
-            CFRelease(k_front);
+            if !ax_saved.is_null() {
+                let k_front = cfstr("AXFrontmost");
+                AXUIElementSetAttributeValue(ax_saved, k_front, kCFBooleanTrue);
+                CFRelease(k_front);
+            }
 
             let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
             f_act(SAVED_APP_OBJ, sel("activateWithOptions:"), 2);
@@ -1040,7 +1124,18 @@ unsafe fn finish_focus_steal() -> bool {
                     current_frontmost_pid()
                 );
             }
-            CFRelease(ax_saved);
+            if !ax_saved.is_null() {
+                CFRelease(ax_saved);
+            }
+        }
+        if mouse_valid {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let line = format!("{:.3},{:.1},{:.1}", now, mx, my);
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(LAST_SELF_HID_PATH) {
+                let _ = f.write_all(line.as_bytes());
+            }
         }
     }
     if !SAVED_APP_OBJ.is_null() {
@@ -1052,16 +1147,13 @@ unsafe fn finish_focus_steal() -> bool {
         SAVED_WIN_AX = ptr::null();
     }
     SAVED_PID.store(0, Ordering::SeqCst);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    let _ = fs::write(LAST_SELF_HID_PATH, format!("{:.3},{:.1},{:.1}", now, mx, my));
-    let _ = fs::set_permissions(LAST_SELF_HID_PATH, fs::Permissions::from_mode(0o600));
     let _ = fs::remove_file(RESTORE_STATE_PATH);
     release_focus_lock();
     restored
 }
 
 unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_front: bool) -> bool {
-    let on_space = !visible_main_windows(&app.localized_name).is_empty();
+    let on_space = list_visible_windows(None, true).iter().any(|w| w.pid == app.pid && w.layer == 0);
     let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
     f_act(app.obj, sel("activateWithOptions:"), 2);
     let wins = ax_children(ax_app, "AXWindows");
@@ -1077,16 +1169,18 @@ unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_
 
     let wait1 = Instant::now() + Duration::from_secs_f64(if on_space { 0.5 } else { 0.2 });
     while Instant::now() < wait1 {
-        let ws = msg_id(cls("NSWorkspace"), sel("sharedWorkspace"));
-        let front = msg_id(ws, sel("frontmostApplication"));
-        if !front.is_null() && msg_i32(front, sel("processIdentifier")) == app.pid {
+        if current_frontmost_pid() == app.pid {
             return true;
         }
         pump_runloop(0.04);
     }
 
-    if !app.bundle_path.is_empty() {
-        let _ = Command::new("/usr/bin/open").arg("-a").arg(&app.bundle_path).status();
+    if !app.bundle_path.is_empty() || !app.bundle_id.is_empty() {
+        if !app.bundle_path.is_empty() {
+            let _ = Command::new("/usr/bin/open").arg("-a").arg(&app.bundle_path).status();
+        } else {
+            let _ = Command::new("/usr/bin/open").arg("-b").arg(&app.bundle_id).status();
+        }
         f_act(app.obj, sel("activateWithOptions:"), 2);
         let wins2 = ax_children(ax_app, "AXWindows");
         if let Some(&w) = wins2.first() {
@@ -1097,9 +1191,7 @@ unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_
         }
         let wait2 = Instant::now() + Duration::from_secs_f64(1.2);
         while Instant::now() < wait2 {
-            let ws = msg_id(cls("NSWorkspace"), sel("sharedWorkspace"));
-            let front = msg_id(ws, sel("frontmostApplication"));
-            if !front.is_null() && msg_i32(front, sel("processIdentifier")) == app.pid {
+            if current_frontmost_pid() == app.pid {
                 pump_runloop(0.08);
                 return true;
             }
@@ -1107,9 +1199,7 @@ unsafe fn activate_target_window(app: &AppInfo, ax_app: AXUIElementRef, require_
         }
     }
 
-    let ws = msg_id(cls("NSWorkspace"), sel("sharedWorkspace"));
-    let front = msg_id(ws, sel("frontmostApplication"));
-    let ok = !front.is_null() && msg_i32(front, sel("processIdentifier")) == app.pid;
+    let ok = current_frontmost_pid() == app.pid;
     if require_front && !ok {
         eprintln!("ERROR: 目標 App '{}' 未取得前景焦點，拒絕送出 CGEvent", app.localized_name);
     }
@@ -1127,7 +1217,8 @@ unsafe fn prepare_focus_steal(app: &AppInfo, ax_app: AXUIElementRef, require_fro
         return Some(ExitCode::UserActive);
     }
     begin_focus_steal(true);
-    if !activate_target_window(app, ax_app, require_front) {
+    let ok = activate_target_window(app, ax_app, require_front);
+    if require_front && !ok {
         let _ = finish_focus_steal();
         return Some(ExitCode::FocusFailed);
     }
@@ -1137,6 +1228,9 @@ unsafe fn prepare_focus_steal(app: &AppInfo, ax_app: AXUIElementRef, require_fro
 // MARK: - AX Traversal & Snapshot Verification
 
 unsafe fn enable_web_accessibility(ax_app: AXUIElementRef) {
+    if !ax_app.is_null() {
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.5);
+    }
     for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
         let k = cfstr(attr);
         AXUIElementSetAttributeValue(ax_app, k, kCFBooleanTrue);
@@ -1195,19 +1289,23 @@ unsafe fn collect_roots(ax_app: AXUIElementRef, scope: &str) -> Vec<AXUIElementR
     roots
 }
 
-unsafe fn walk_ax(
+const MAX_AX_NODES: usize = 5000;
+
+unsafe fn walk_ax_inner(
     el: AXUIElementRef,
     depth: usize,
     max_depth: usize,
     roles: Option<&HashSet<String>>,
-    query: Option<&str>,
+    query_lower: Option<&str>,
     min_y: f64,
     require_rect: bool,
+    visited: &mut usize,
     out: &mut Vec<(AXUIElementRef, AXItem)>,
 ) {
-    if depth > max_depth {
+    if depth > max_depth || *visited >= MAX_AX_NODES {
         return;
     }
+    *visited += 1;
     let role = ax_str(el, "AXRole");
     let title = ax_str(el, "AXTitle");
     let desc = ax_str(el, "AXDescription");
@@ -1220,8 +1318,8 @@ unsafe fn walk_ax(
         let has_geom = r.size.width > 0.0 && r.size.height > 0.0;
         let pass_geom = !require_rect || (r.origin.y >= min_y && has_geom);
         if pass_geom {
-            let match_q = query
-                .map(|q| combined.to_lowercase().contains(&q.to_lowercase()))
+            let match_q = query_lower
+                .map(|ql| combined.to_lowercase().contains(ql))
                 .unwrap_or(true);
             if match_q {
                 CFRetain(el);
@@ -1247,9 +1345,26 @@ unsafe fn walk_ax(
     }
 
     for child in ax_children(el, "AXChildren") {
-        walk_ax(child, depth + 1, max_depth, roles, query, min_y, require_rect, out);
+        if *visited < MAX_AX_NODES {
+            walk_ax_inner(child, depth + 1, max_depth, roles, query_lower, min_y, require_rect, visited, out);
+        }
         CFRelease(child);
     }
+}
+
+unsafe fn walk_ax(
+    el: AXUIElementRef,
+    depth: usize,
+    max_depth: usize,
+    roles: Option<&HashSet<String>>,
+    query: Option<&str>,
+    min_y: f64,
+    require_rect: bool,
+    out: &mut Vec<(AXUIElementRef, AXItem)>,
+) {
+    let ql = query.map(|q| q.to_lowercase());
+    let mut visited = 0usize;
+    walk_ax_inner(el, depth, max_depth, roles, ql.as_deref(), min_y, require_rect, &mut visited, out);
 }
 
 fn free_ax_matches(matches: Vec<(AXUIElementRef, AXItem)>) {
@@ -1354,34 +1469,37 @@ unsafe fn wait_for_state_change(
     expect_disappear: Option<&str>,
     timeout_sec: f64,
 ) -> (bool, bool) {
+    let has_explicit = expect_appear.is_some() || expect_disappear.is_some();
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_sec);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(80));
-        if let Some(app_txt) = expect_appear {
-            let mut tmp = Vec::new();
-            let roots = collect_roots(ax_app, scope);
-            for &r in &roots {
-                walk_ax(r, 0, 38, None, Some(app_txt), 0.0, false, &mut tmp);
-                CFRelease(r);
+        if has_explicit {
+            let mut appear_ok = true;
+            let mut disappear_ok = true;
+            if let Some(app_txt) = expect_appear {
+                let mut tmp = Vec::new();
+                let roots = collect_roots(ax_app, scope);
+                for &r in &roots {
+                    walk_ax(r, 0, 38, None, Some(app_txt), 0.0, false, &mut tmp);
+                    CFRelease(r);
+                }
+                appear_ok = !tmp.is_empty();
+                free_ax_matches(tmp);
             }
-            let ok = !tmp.is_empty();
-            free_ax_matches(tmp);
-            if ok {
-                return (true, false);
+            if let Some(dis_txt) = expect_disappear {
+                let mut tmp = Vec::new();
+                let roots = collect_roots(ax_app, scope);
+                for &r in &roots {
+                    walk_ax(r, 0, 38, None, Some(dis_txt), 0.0, false, &mut tmp);
+                    CFRelease(r);
+                }
+                disappear_ok = tmp.is_empty();
+                free_ax_matches(tmp);
             }
-        }
-        if let Some(dis_txt) = expect_disappear {
-            let mut tmp = Vec::new();
-            let roots = collect_roots(ax_app, scope);
-            for &r in &roots {
-                walk_ax(r, 0, 38, None, Some(dis_txt), 0.0, false, &mut tmp);
-                CFRelease(r);
+            if appear_ok && disappear_ok {
+                return (true, expect_disappear.is_some());
             }
-            let gone = tmp.is_empty();
-            free_ax_matches(tmp);
-            if gone {
-                return (true, true);
-            }
+            continue;
         }
         if !element_still_present(ax_app, scope, roles, target, contains, min_y, require_rect) {
             return (true, true);
@@ -1595,6 +1713,35 @@ unsafe fn restore_pasteboard(saved: Vec<Vec<(Id, Id)>>, expected_cc: isize) {
 
 // MARK: - Capture & In-Process Apple Vision OCR
 
+unsafe fn clamped_bounds_rect(w: &WinInfo) -> CGRect {
+    let mut best = CGDisplayBounds(CGMainDisplayID());
+    let mut ids = [0u32; 16];
+    let mut cnt = 0u32;
+    if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut cnt) == 0 && cnt > 0 {
+        let mut best_area = -1.0_f64;
+        for &d in &ids[..cnt as usize] {
+            let db = CGDisplayBounds(d);
+            let x0 = w.x.max(db.origin.x);
+            let y0 = w.y.max(db.origin.y);
+            let x1 = (w.x + w.width).min(db.origin.x + db.size.width);
+            let y1 = (w.y + w.height).min(db.origin.y + db.size.height);
+            let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+            if area > best_area {
+                best_area = area;
+                best = db;
+            }
+        }
+    }
+    let x0 = w.x.max(best.origin.x);
+    let y0 = w.y.max(best.origin.y);
+    let x1 = (w.x + w.width).min(best.origin.x + best.size.width);
+    let y1 = (w.y + w.height).min(best.origin.y + best.size.height);
+    CGRect {
+        origin: CGPoint { x: x0, y: y0 },
+        size: CGSize { width: (x1 - x0).max(1.0), height: (y1 - y0).max(1.0) },
+    }
+}
+
 unsafe fn capture_image(win: Option<&WinInfo>, bounds_mode: bool, full_mode: bool, out_path: &str) -> (bool, &'static str) {
     if CGPreflightScreenCaptureAccess() == 0 {
         return (false, "no_screen_recording_permission");
@@ -1603,8 +1750,14 @@ unsafe fn capture_image(win: Option<&WinInfo>, bounds_mode: bool, full_mode: boo
     if full_mode || win.is_none() {
         cmd.args(["-x", out_path]);
     } else if bounds_mode {
-        let w = win.unwrap();
-        let rect_arg = format!("{},{},{},{}", w.x as i32, w.y as i32, w.width as i32, w.height as i32);
+        let cr = clamped_bounds_rect(win.unwrap());
+        let rect_arg = format!(
+            "{},{},{},{}",
+            cr.origin.x.round() as i32,
+            cr.origin.y.round() as i32,
+            cr.size.width.round() as i32,
+            cr.size.height.round() as i32
+        );
         cmd.args(["-x", "-R", &rect_arg, out_path]);
     } else {
         let w = win.unwrap();
@@ -1692,9 +1845,11 @@ unsafe fn recognize_ocr_boxes(image_path: &str, frame: CGRect) -> (String, Vec<O
     (lines.join("\n"), boxes)
 }
 
-unsafe fn target_frame(win: Option<&WinInfo>, full_mode: bool) -> CGRect {
+unsafe fn target_frame_for_capture(win: Option<&WinInfo>, bounds_mode: bool, full_mode: bool) -> CGRect {
     if full_mode || win.is_none() {
         CGDisplayBounds(CGMainDisplayID())
+    } else if bounds_mode {
+        clamped_bounds_rect(win.unwrap())
     } else {
         let w = win.unwrap();
         CGRect {
@@ -1702,6 +1857,10 @@ unsafe fn target_frame(win: Option<&WinInfo>, full_mode: bool) -> CGRect {
             size: CGSize { width: w.width, height: w.height },
         }
     }
+}
+
+unsafe fn target_frame(win: Option<&WinInfo>, full_mode: bool) -> CGRect {
+    target_frame_for_capture(win, false, full_mode)
 }
 
 // MARK: - CLI Utilities
@@ -1843,8 +2002,73 @@ fn append_audit_log(
     }
 }
 
-fn enforce_capability_and_bundle(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyConfig) {
-    let mutating = matches!(cmd, "click" | "key" | "paste" | "menu");
+fn bundle_pattern_matches(bid: &str, pat: &str) -> bool {
+    let b = bid.to_lowercase();
+    let p = pat.trim().to_lowercase();
+    if p.is_empty() || b.is_empty() {
+        return false;
+    }
+    if b == p {
+        return true;
+    }
+    if p.ends_with('.') {
+        return b.starts_with(&p);
+    }
+    b.starts_with(&format!("{}.", p))
+}
+
+fn default_verify_dir() -> String {
+    if let Ok(v) = env::var("MACAXCTL_OUT_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let disk1_tmp = "/Volumes/disk1/tmp/visual_verify";
+    if std::path::Path::new("/Volumes/disk1/tmp").is_dir() {
+        return disk1_tmp.to_string();
+    }
+    env::temp_dir().join("macaxctl_verify").to_string_lossy().into_owned()
+}
+
+fn sanitize_filename_part(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() { "app".to_string() } else { out }
+}
+
+unsafe fn bundle_id_for_pid(pid: i32) -> String {
+    if pid <= 0 {
+        return String::new();
+    }
+    let f_pid: unsafe extern "C" fn(Id, Sel, i32) -> Id = mem::transmute(objc_msgSend as *const c_void);
+    let app = f_pid(cls("NSRunningApplication"), sel("runningApplicationWithProcessIdentifier:"), pid);
+    if app.is_null() {
+        return String::new();
+    }
+    app_bundle_id(app)
+}
+
+unsafe fn enforce_screen_no_denied_bundles(cmd: &str, cfg: &PolicyConfig) {
+    let wins = list_visible_windows(None, true);
+    let mut checked_pids: HashSet<i32> = HashSet::new();
+    for w in wins {
+        if w.layer != 0 || w.width < 40.0 || w.height < 40.0 || !checked_pids.insert(w.pid) {
+            continue;
+        }
+        let bid = bundle_id_for_pid(w.pid);
+        if !bid.is_empty() && cfg.deny_bundles.iter().any(|p| bundle_pattern_matches(&bid, p)) {
+            println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"sensitive_bundle_visible_on_screen\",\"bundleId\":{}}}", json_escape(&bid));
+            append_audit_log(cfg, cmd, Some(&w.owner), "screen_bundle_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+            process::exit(ExitCode::PolicyBlocked as i32);
+        }
+    }
+}
+
+fn enforce_capability_and_bundle_ex(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyConfig, force_mutating: bool) {
+    let mutating = force_mutating || matches!(cmd, "click" | "key" | "paste" | "menu" | "scroll");
     if mutating && (cfg.read_only || cfg.deny_actions.contains(cmd)) {
         let reason = if cfg.read_only { "read_only_mode" } else { "action_denied_by_policy" };
         println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":{},\"cmd\":{}}}", json_escape(reason), json_escape(cmd));
@@ -1853,13 +2077,23 @@ fn enforce_capability_and_bundle(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyC
     }
     if let Some(a) = app {
         let bid = a.bundle_id.to_lowercase();
-        let allowed = cfg.allow_bundles.iter().any(|p| bid == *p || bid.starts_with(p));
-        if !allowed && cfg.deny_bundles.iter().any(|p| bid == *p || bid.starts_with(p)) {
+        let denied = cfg.deny_bundles.iter().any(|p| bundle_pattern_matches(&bid, p));
+        // deny_bundles 永遠優先於 allow_bundles；若同時指定 --allow-bundle，則實施嚴格白名單門禁
+        if denied {
             println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"sensitive_bundle_blocked\",\"bundleId\":{}}}", json_escape(&a.bundle_id));
             append_audit_log(cfg, cmd, Some(&a.localized_name), "bundle_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
             process::exit(ExitCode::PolicyBlocked as i32);
         }
+        if !cfg.allow_bundles.is_empty() && !cfg.allow_bundles.iter().any(|p| bundle_pattern_matches(&bid, p)) {
+            println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"bundle_not_in_allowlist\",\"bundleId\":{}}}", json_escape(&a.bundle_id));
+            append_audit_log(cfg, cmd, Some(&a.localized_name), "allowlist_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+            process::exit(ExitCode::PolicyBlocked as i32);
+        }
     }
+}
+
+fn enforce_capability_and_bundle(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyConfig) {
+    enforce_capability_and_bundle_ex(cmd, app, cfg, false);
 }
 
 fn compute_ack_token(cmd: &str, app_name: &str, role: &str, title: &str) -> String {
@@ -1906,9 +2140,13 @@ fn check_element_safety(cmd: &str, app_name: &str, role: &str, title: &str, desc
 unsafe fn collect_post_state_json(app_name: Option<&str>) -> String {
     let mut f_name = String::new();
     let mut f_pid = 0i32;
-    if let Some((pid, app_obj, _)) = frontmost_app() {
+    if let Some((pid, app_obj, fw)) = frontmost_app() {
         f_pid = pid;
         f_name = from_nsstring(msg_id(app_obj, sel("localizedName")));
+        if !fw.is_null() {
+            CFRelease(fw);
+        }
+        CFRelease(app_obj);
     }
     let modal_detected = if let Some(an) = app_name {
         list_visible_windows(Some(an), true)
@@ -2079,6 +2317,7 @@ fn main() {
                     eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
                 thread::sleep(Duration::from_millis(150));
@@ -2089,7 +2328,7 @@ fn main() {
                 let query = flag_val(&args, "--query");
                 let top_win = visible_main_windows(app_name).into_iter().next();
                 let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y));
-                let max_depth = flag_val(&args, "--max-depth").and_then(|s| s.parse().ok()).unwrap_or(38);
+                let max_depth = flag_val(&args, "--max-depth").and_then(|s| s.parse().ok()).unwrap_or(38usize).min(64);
                 let require_rect = scope != "menubar";
 
                 let mut found = Vec::new();
@@ -2279,17 +2518,22 @@ fn main() {
                                 eprintln!("ERROR: AXPress 失敗 (code={}) for '{}'（預設非奪焦模式禁止奪焦；若需 fallback 請傳入 --focus fallback）", err, target_text);
                                 process::exit(ExitCode::NotFound as i32);
                             }
-                        }
-
-                        if !element_still_present(ax_app, scope, &roles, target_text, contains_match, min_y, require_rect) {
-                            println!(
-                                "{{\"ok\":true,\"method\":\"axpress_delayed\",\"verified\":\"true\",\"focusRestored\":false,\"clicked\":{}}}",
-                                item.to_json()
-                            );
-                            free_ax_matches(found);
-                            CFRelease(ax_app);
-                            CFRelease(app.obj);
-                            process::exit(ExitCode::Ok as i32);
+                            // 僅當 err == K_AX_ERROR_SUCCESS 才檢查是否延遲消失（避免 AXPress 失敗時誤報 axpress_delayed）
+                            if err == K_AX_ERROR_SUCCESS
+                                && !element_still_present(ax_app, scope, &roles, target_text, contains_match, min_y, require_rect)
+                            {
+                                let ps = collect_post_state_json(Some(app_name));
+                                append_audit_log(&policy, cmd, Some(app_name), "axpress_delayed", false, "allowed", 0);
+                                println!(
+                                    "{{\"ok\":true,\"method\":\"axpress_delayed\",\"verified\":\"true\",\"focusRestored\":false,\"clicked\":{},\"postState\":{}}}",
+                                    item.to_json(),
+                                    ps
+                                );
+                                free_ax_matches(found);
+                                CFRelease(ax_app);
+                                CFRelease(app.obj);
+                                process::exit(ExitCode::Ok as i32);
+                            }
                         }
 
                         if item.width <= 0 || item.height <= 0 {
@@ -2299,18 +2543,19 @@ fn main() {
                         if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
                             process::exit(code as i32);
                         }
+                        let guard = FocusGuard::new();
                         let fresh = ax_rect(el);
                         let cx = if fresh.size.width > 0.0 { fresh.mid_x() } else { item.mid_x };
                         let cy = if fresh.size.height > 0.0 { fresh.mid_y() } else { item.mid_y };
                         if let Some(hpid) = hit_test_top_pid(cx, cy) {
                             if hpid != app.pid {
-                                let _ = finish_focus_steal();
+                                let _ = guard.finish();
                                 eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", cx, cy, hpid, app.pid);
                                 process::exit(ExitCode::FocusFailed as i32);
                             }
                         }
                         click_point(cx, cy);
-                        let restored = finish_focus_steal();
+                        let restored = guard.finish();
                         let ps = collect_post_state_json(Some(app_name));
                         append_audit_log(&policy, cmd, Some(app_name), "cgevent_restore", restored, "allowed", 0);
                         println!(
@@ -2333,8 +2578,8 @@ fn main() {
                             .into_iter()
                             .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
                     });
-                    let tmp_dir = "/Volumes/disk1/tmp/visual_verify";
-                    let _ = fs::create_dir_all(tmp_dir);
+                    let tmp_dir = default_verify_dir();
+                    let _ = fs::create_dir_all(&tmp_dir);
                     let tmp_shot = format!("{}/ocr_click_rs_{}.png", tmp_dir, process::id());
                     let (cap_ok, _) = capture_image(win.as_ref(), false, win.is_none(), &tmp_shot);
                     if cap_ok {
@@ -2353,12 +2598,14 @@ fn main() {
                             })
                             .collect();
                         if let Some(&hit_box) = select_match(&ocr_matches, &args) {
+                            check_element_safety(cmd, app_name, "AXOCRText", &hit_box.text, "", &policy);
                             if fmode == FocusMode::Never {
                                 if is_browser_app(Some(&app), app_name) {
                                     eprintln!("ERROR: 預設非奪焦模式下禁止對瀏覽器送出前景 OCR 點擊；如需降級瞬間奪焦並立即歸還，請傳入 --focus fallback / --allow-focus-fallback");
                                     process::exit(ExitCode::FocusFailed as i32);
                                 }
                                 let ok = post_mouse_to_pid(app.pid, hit_box.mid_x, hit_box.mid_y);
+                                append_audit_log(&policy, cmd, Some(app_name), "postToPid_ocr", false, "allowed", if ok { 0 } else { ExitCode::FocusFailed as i32 });
                                 println!(
                                     "{{\"ok\":{},\"mode\":\"ocr_fallback\",\"method\":\"postToPid_ocr\",\"focusRestored\":false,\"clicked\":{}}}",
                                     ok,
@@ -2369,15 +2616,17 @@ fn main() {
                             if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
                                 process::exit(code as i32);
                             }
+                            let guard = FocusGuard::new();
                             if let Some(hpid) = hit_test_top_pid(hit_box.mid_x, hit_box.mid_y) {
                                 if hpid != app.pid {
-                                    let _ = finish_focus_steal();
+                                    let _ = guard.finish();
                                     eprintln!("ERROR: OCR 命中座標被 PID={} 遮蔽，中止點擊", hpid);
                                     process::exit(ExitCode::FocusFailed as i32);
                                 }
                             }
                             click_point(hit_box.mid_x, hit_box.mid_y);
-                            let restored = finish_focus_steal();
+                            let restored = guard.finish();
+                            append_audit_log(&policy, cmd, Some(app_name), "ocr_restore", restored, "allowed", 0);
                             println!(
                                 "{{\"ok\":true,\"mode\":\"ocr_fallback\",\"method\":\"ocr_restore\",\"focusRestored\":{},\"clicked\":{}}}",
                                 restored,
@@ -2403,6 +2652,7 @@ fn main() {
                     eprintln!("ERROR: 無效的 --app 或 --key");
                     process::exit(ExitCode::Error as i32);
                 };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 let fmode = resolve_focus_mode(&args);
                 let mut flags = 0u64;
@@ -2430,6 +2680,7 @@ fn main() {
                         (c, t)
                     };
                     if terminated || a_cnt != b_cnt || a_title != b_title || fmode == FocusMode::Never || !is_browser_app(Some(&app), app_name) {
+                        append_audit_log(&policy, cmd, Some(app_name), "postToPid", false, "allowed", 0);
                         println!(
                             "{{\"ok\":true,\"key\":{},\"cmd\":{},\"method\":\"postToPid\",\"focusRestored\":false}}",
                             json_escape(kname),
@@ -2444,8 +2695,10 @@ fn main() {
                 if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
                     process::exit(ec as i32);
                 }
+                let guard = FocusGuard::new();
                 send_key(code, flags, None);
-                let restored = finish_focus_steal();
+                let restored = guard.finish();
+                append_audit_log(&policy, cmd, Some(app_name), "cgevent_restore", restored, "allowed", 0);
                 println!(
                     "{{\"ok\":true,\"key\":{},\"cmd\":{},\"method\":\"cgevent_restore\",\"focusRestored\":{}}}",
                     json_escape(kname),
@@ -2475,6 +2728,21 @@ fn main() {
                     process::exit(ExitCode::Error as i32);
                 };
 
+                let parsed_xy: Option<(f64, f64)> = match (flag_val(&args, "--x"), flag_val(&args, "--y")) {
+                    (Some(xs), Some(ys)) => {
+                        let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) else {
+                            eprintln!("ERROR: 無效的 --x/--y 座標");
+                            process::exit(ExitCode::Error as i32);
+                        };
+                        Some((x, y))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        eprintln!("ERROR: --x 與 --y 必須同時提供");
+                        process::exit(ExitCode::Error as i32);
+                    }
+                };
+
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
                 let fmode = resolve_focus_mode(&args);
@@ -2482,36 +2750,56 @@ fn main() {
                 let restore_pb = has_flag(&args, "--restore-clipboard");
                 let concealed = has_flag(&args, "--concealed");
 
-                if !submitted {
+                // 前置查找目標輸入框並完成 check_element_safety（嚴禁於奪焦後才 Exit 15 導致焦點未歸還）
+                let mut pre_click_pt: Option<(f64, f64)> = parsed_xy;
+                if pre_click_pt.is_none() {
                     if let Some(in_title) = flag_val(&args, "--title") {
-                        let role_str = flag_val(&args, "--role").unwrap_or("AXTextArea,AXTextField");
+                        let role_str = flag_val(&args, "--role").unwrap_or("AXTextArea,AXTextField,AXButton");
                         let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
+                        let top_win = visible_main_windows(app_name).into_iter().next();
+                        let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, "window", top_win.as_ref().map(|w| w.y));
                         let contains_match = has_flag(&args, "--contains");
                         let mut found = Vec::new();
                         for r in collect_roots(ax_app, "window") {
-                            walk_ax(r, 0, 38, Some(&roles), None, 0.0, false, &mut found);
+                            walk_ax(r, 0, 38, Some(&roles), None, min_y, false, &mut found);
                             CFRelease(r);
                         }
                         let m: Vec<&(AXUIElementRef, AXItem)> = found.iter().filter(|(_, it)| match_field(it, in_title, contains_match)).collect();
-                        if let Some(&&(el, ref it)) = select_match(&m, &args) {
+                        let picked = select_match(&m, &args);
+                        if let Some(&&(el, ref it)) = picked {
                             check_element_safety(cmd, app_name, &it.role, &it.title, &it.desc, &policy);
-                            let kv = cfstr("AXValue");
-                            let cftxt = cfstr(&raw_text);
-                            let err = AXUIElementSetAttributeValue(el, kv, cftxt);
-                            CFRelease(kv);
-                            CFRelease(cftxt);
-                            if err == K_AX_ERROR_SUCCESS {
-                                thread::sleep(Duration::from_millis(100));
-                                let readback = ax_str(el, "AXValue");
-                                let prefix: String = raw_text.chars().take(24).collect();
-                                if readback.contains(&prefix) {
-                                    println!("{{\"ok\":true,\"chars\":{},\"submitted\":false,\"method\":\"axvalue\",\"focusRestored\":false}}", raw_text.chars().count());
-                                    free_ax_matches(found);
-                                    process::exit(ExitCode::Ok as i32);
+                            if !submitted {
+                                let kv = cfstr("AXValue");
+                                let cftxt = cfstr(&raw_text);
+                                let err = AXUIElementSetAttributeValue(el, kv, cftxt);
+                                CFRelease(kv);
+                                CFRelease(cftxt);
+                                if err == K_AX_ERROR_SUCCESS {
+                                    thread::sleep(Duration::from_millis(100));
+                                    let readback = ax_str(el, "AXValue");
+                                    let prefix: String = raw_text.chars().take(24).collect();
+                                    if it.role == "AXSecureTextField" || readback.contains(&prefix) {
+                                        append_audit_log(&policy, cmd, Some(app_name), "axvalue", false, "allowed", 0);
+                                        println!("{{\"ok\":true,\"chars\":{},\"submitted\":false,\"method\":\"axvalue\",\"focusRestored\":false}}", raw_text.chars().count());
+                                        free_ax_matches(found);
+                                        CFRelease(ax_app);
+                                        CFRelease(app.obj);
+                                        process::exit(ExitCode::Ok as i32);
+                                    }
                                 }
                             }
+                            if it.width > 0 && it.height > 0 {
+                                let cx = if it.width > 260 { it.x as f64 + (it.width as f64 * 0.3).min(180.0) } else { it.mid_x };
+                                pre_click_pt = Some((cx, it.mid_y));
+                            }
+                            free_ax_matches(found);
+                        } else {
+                            free_ax_matches(found);
+                            if fmode != FocusMode::Never {
+                                eprintln!("ERROR: 找不到輸入框 '{}'", in_title);
+                                process::exit(ExitCode::NotFound as i32);
+                            }
                         }
-                        free_ax_matches(found);
                     }
                 }
 
@@ -2523,34 +2811,17 @@ fn main() {
                 if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
                     process::exit(ec as i32);
                 }
+                let guard = FocusGuard::new();
 
-                if let (Some(xs), Some(ys)) = (flag_val(&args, "--x"), flag_val(&args, "--y")) {
-                    if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) {
-                        click_point(x, y);
-                        thread::sleep(Duration::from_millis(200));
+                if let Some((cx, cy)) = pre_click_pt {
+                    if let Some(hpid) = hit_test_top_pid(cx, cy) {
+                        if hpid != app.pid {
+                            let _ = guard.finish();
+                            eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", cx, cy, hpid, app.pid);
+                            process::exit(ExitCode::FocusFailed as i32);
+                        }
                     }
-                } else if let Some(in_title) = flag_val(&args, "--title") {
-                    let role_str = flag_val(&args, "--role").unwrap_or("AXTextArea,AXTextField,AXButton");
-                    let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
-                    let top_win = visible_main_windows(app_name).into_iter().next();
-                    let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, "window", top_win.as_ref().map(|w| w.y));
-                    let contains_match = has_flag(&args, "--contains");
-                    let mut found = Vec::new();
-                    for r in collect_roots(ax_app, "window") {
-                        walk_ax(r, 0, 38, Some(&roles), None, min_y, true, &mut found);
-                        CFRelease(r);
-                    }
-                    let m: Vec<&(AXUIElementRef, AXItem)> = found.iter().filter(|(_, it)| match_field(it, in_title, contains_match)).collect();
-                    let Some(&&(_, ref r)) = select_match(&m, &args) else {
-                        free_ax_matches(found);
-                        let _ = finish_focus_steal();
-                        eprintln!("ERROR: 找不到輸入框 '{}'", in_title);
-                        process::exit(ExitCode::NotFound as i32);
-                    };
-                    check_element_safety(cmd, app_name, &r.role, &r.title, &r.desc, &policy);
-                    let cx = if r.width > 260 { r.x as f64 + (r.width as f64 * 0.3).min(180.0) } else { r.mid_x };
-                    click_point(cx, r.mid_y);
-                    free_ax_matches(found);
+                    click_point(cx, cy);
                     thread::sleep(Duration::from_millis(200));
                 }
 
@@ -2567,7 +2838,10 @@ fn main() {
                     restore_pasteboard(backup, expected_cc);
                 }
                 msg_void(pool, sel("drain"));
-                let restored = finish_focus_steal();
+                let restored = guard.finish();
+                CFRelease(ax_app);
+                CFRelease(app.obj);
+                append_audit_log(&policy, cmd, Some(app_name), "paste_restore", restored, "allowed", 0);
                 println!(
                     "{{\"ok\":true,\"chars\":{},\"submitted\":{},\"method\":\"paste_restore\",\"focusRestored\":{}}}",
                     raw_text.chars().count(),
@@ -2638,6 +2912,9 @@ fn main() {
                             if !traversed.is_empty() { send_key(53, 0, Some(app.pid)); }
                             return Err(format!("選單找不到 '{}'", seg));
                         };
+                        if is_leaf {
+                            check_element_safety(cmd, app_name, "AXMenuItem", &hit_title, "", &policy);
+                        }
                         let mut sub = if !is_leaf { ax_children(chosen, "AXChildren") } else { Vec::new() };
                         if is_leaf || sub.is_empty() {
                             let err = ax_press(chosen);
@@ -2665,6 +2942,10 @@ fn main() {
                             container = ptr::null();
                         }
                         for s in sub { CFRelease(s); }
+                        if !is_leaf && container.is_null() {
+                            if !traversed.is_empty() { send_key(53, 0, Some(app.pid)); }
+                            return Err(format!("選單展開 '{}' 後無子選單", seg));
+                        }
                         if container.is_null() {
                             break;
                         }
@@ -2674,19 +2955,22 @@ fn main() {
                 };
 
                 let mut res = run_menu();
+                let mut guard_opt: Option<FocusGuard> = None;
                 if res.is_err() && fmode == FocusMode::Fallback {
                     if let Some(ec) = prepare_focus_steal(&app, ax_app, false) {
                         process::exit(ec as i32);
                     }
+                    guard_opt = Some(FocusGuard::new());
                     did_steal = true;
                     res = run_menu();
                 }
 
-                let restored = if did_steal { finish_focus_steal() } else { false };
+                let restored = if let Some(g) = guard_opt { g.finish() } else { false };
                 match res {
                     Ok(trav) => {
                         let t_json: Vec<String> = trav.iter().map(|s| json_escape(s)).collect();
                         let method = if did_steal { "axmenu_restore" } else { "axmenu_nofocus" };
+                        append_audit_log(&policy, cmd, Some(app_name), method, restored, "allowed", 0);
                         println!(
                             "{{\"ok\":true,\"traversed\":[{}],\"method\":{},\"focusRestored\":{}}}",
                             t_json.join(","),
@@ -2695,6 +2979,7 @@ fn main() {
                         );
                     }
                     Err(e) => {
+                        append_audit_log(&policy, cmd, Some(app_name), if did_steal { "axmenu_restore" } else { "axmenu_nofocus" }, restored, "error", ExitCode::NotFound as i32);
                         eprintln!("ERROR: {}", e);
                         process::exit(ExitCode::NotFound as i32);
                     }
@@ -2729,7 +3014,14 @@ fn main() {
                     };
                     (w.x + (nx.clamp(0.0, 1000.0) / 1000.0) * w.width, w.y + (ny.clamp(0.0, 1000.0) / 1000.0) * w.height)
                 } else if let (Some(xs), Some(ys)) = (flag_val(&args, "--x"), flag_val(&args, "--y")) {
-                    (xs.parse::<f64>().unwrap_or(0.0), ys.parse::<f64>().unwrap_or(0.0))
+                    let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) else {
+                        eprintln!("ERROR: 無效的 --x/--y 座標");
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    (x, y)
+                } else if flag_val(&args, "--x").is_some() || flag_val(&args, "--y").is_some() {
+                    eprintln!("ERROR: --x 與 --y 必須同時提供");
+                    process::exit(ExitCode::Error as i32);
                 } else if let Some(w) = visible_main_windows(app_name).into_iter().next().or_else(|| {
                     list_visible_windows(Some(app_name), false).into_iter().find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
                 }) {
@@ -2755,15 +3047,16 @@ fn main() {
                 if let Some(ec) = prepare_focus_steal(&app, ax_app, true) {
                     process::exit(ec as i32);
                 }
+                let guard = FocusGuard::new();
                 if let Some(hpid) = hit_test_top_pid(sx, sy) {
                     if hpid != app.pid {
-                        let _ = finish_focus_steal();
+                        let _ = guard.finish();
                         eprintln!("ERROR: 座標 ({},{}) 最上層視窗屬於 PID={} 而非目標 PID={}", sx, sy, hpid, app.pid);
                         process::exit(ExitCode::FocusFailed as i32);
                     }
                 }
                 let ok = post_scroll(None, sx, sy, dy, dx, repeat);
-                let restored = finish_focus_steal();
+                let restored = guard.finish();
                 CFRelease(ax_app);
                 CFRelease(app.obj);
                 let ps = collect_post_state_json(Some(app_name));
@@ -2790,19 +3083,19 @@ fn main() {
                     eprintln!("ERROR: 找不到目標 App '{}'", app_name);
                     process::exit(ExitCode::Error as i32);
                 };
-                enforce_capability_and_bundle(cmd, Some(&app), &policy);
-                let ax_app = AXUIElementCreateApplication(app.pid);
-                enable_web_accessibility(ax_app);
-
-                let scope = flag_val(&args, "--scope").unwrap_or("window");
-                let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXStaticText,AXLink,AXTextField,AXTextArea");
-                let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
                 let auto_press: Vec<String> = flag_val(&args, "--auto-press")
                     .unwrap_or("")
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                enforce_capability_and_bundle_ex(cmd, Some(&app), &policy, !auto_press.is_empty());
+                let ax_app = AXUIElementCreateApplication(app.pid);
+                enable_web_accessibility(ax_app);
+
+                let scope = flag_val(&args, "--scope").unwrap_or("window");
+                let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXStaticText,AXLink,AXTextField,AXTextArea");
+                let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
                 let timeout_sec = flag_val(&args, "--timeout").and_then(|s| s.parse::<f64>().ok()).unwrap_or(45.0);
                 let interval_sec = flag_val(&args, "--interval").and_then(|s| s.parse::<f64>().ok()).unwrap_or(2.0).max(0.5);
                 let tail_n = flag_val(&args, "--tail").and_then(|s| s.parse::<usize>().ok()).unwrap_or(25);
@@ -2821,8 +3114,11 @@ fn main() {
                     if !auto_press.is_empty() {
                         for &(el, ref it) in &found {
                             if it.role == "AXButton" && auto_press.iter().any(|p| *p == it.title || *p == it.desc) {
+                                check_element_safety(cmd, app_name, &it.role, &it.title, &it.desc, &policy);
                                 if ax_press(el) == K_AX_ERROR_SUCCESS {
-                                    auto_pressed.push(if !it.title.is_empty() { it.title.clone() } else { it.desc.clone() });
+                                    let pressed = if !it.title.is_empty() { it.title.clone() } else { it.desc.clone() };
+                                    append_audit_log(&policy, cmd, Some(app_name), "wait_auto_press", false, "allowed", 0);
+                                    auto_pressed.push(pressed);
                                     thread::sleep(Duration::from_millis(400));
                                 }
                             }
@@ -2831,16 +3127,15 @@ fn main() {
                     last_items = found.iter().map(|(_, it)| it.clone()).collect();
                     free_ax_matches(found);
 
-                    if let Some(t) = appear_t {
-                        if last_items.iter().any(|it| match_field(it, t, true)) {
-                            met = true;
-                            break;
-                        }
-                    } else if let Some(t) = disappear_t {
-                        if !last_items.is_empty() && !last_items.iter().any(|it| match_field(it, t, true)) {
-                            met = true;
-                            break;
-                        }
+                    let appear_ok = appear_t
+                        .map(|t| last_items.iter().any(|it| match_field(it, t, true)))
+                        .unwrap_or(true);
+                    let disappear_ok = disappear_t
+                        .map(|t| !last_items.is_empty() && !last_items.iter().any(|it| match_field(it, t, true)))
+                        .unwrap_or(true);
+                    if appear_ok && disappear_ok {
+                        met = true;
+                        break;
                     }
                     if Instant::now() >= deadline {
                         break;
@@ -2891,9 +3186,15 @@ fn main() {
                     eprintln!("ERROR: 需要 --app <AppName>");
                     process::exit(ExitCode::Error as i32);
                 };
+                if let Some(app) = find_app(app_name) {
+                    enforce_capability_and_bundle(cmd, Some(&app), &policy);
+                    CFRelease(app.obj);
+                }
                 let full_mode = has_flag(&args, "--full");
                 let bounds_mode = has_flag(&args, "--bounds");
-                let restored = false;
+                if full_mode || bounds_mode {
+                    enforce_screen_no_denied_bundles(cmd, &policy);
+                }
 
                 let mut wins = visible_main_windows(app_name);
                 if wins.is_empty() && !bounds_mode && !full_mode {
@@ -2907,13 +3208,26 @@ fn main() {
                     process::exit(ExitCode::NotFound as i32);
                 }
                 let win = wins.first();
-                let default_dir = "/Volumes/disk1/tmp/visual_verify";
-                let _ = fs::create_dir_all(default_dir);
-                let safe_name = app_name.replace(' ', "_");
-                let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let out_path = flag_val(&args, "--out")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{}/{}_{}.png", default_dir, safe_name, ts));
+                if let Some(w) = win {
+                    let wbid = bundle_id_for_pid(w.pid);
+                    if !wbid.is_empty() && policy.deny_bundles.iter().any(|p| bundle_pattern_matches(&wbid, p)) {
+                        println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"sensitive_bundle_blocked\",\"bundleId\":{}}}", json_escape(&wbid));
+                        append_audit_log(&policy, cmd, Some(&w.owner), "bundle_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
+                        process::exit(ExitCode::PolicyBlocked as i32);
+                    }
+                }
+                let out_path = if let Some(p) = flag_val(&args, "--out") {
+                    p.to_string()
+                } else {
+                    let default_dir = default_verify_dir();
+                    if let Err(e) = fs::create_dir_all(&default_dir) {
+                        eprintln!("ERROR: 無法建立截圖目錄 '{}': {}", default_dir, e);
+                        process::exit(ExitCode::CaptureOrPerm as i32);
+                    }
+                    let safe_name = sanitize_filename_part(app_name);
+                    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                    format!("{}/{}_{}_{}.png", default_dir, safe_name, ts_ms, process::id())
+                };
 
                 let (cap_ok, method) = capture_image(win, bounds_mode, full_mode, &out_path);
                 if !cap_ok {
@@ -2923,7 +3237,7 @@ fn main() {
 
                 let want_boxes = has_flag(&args, "--boxes");
                 let want_ocr = has_flag(&args, "--ocr") || want_boxes;
-                let frame = target_frame(win, full_mode);
+                let frame = target_frame_for_capture(win, bounds_mode, full_mode);
                 let (ocr_text, boxes) = if want_ocr {
                     recognize_ocr_boxes(&out_path, frame)
                 } else {
@@ -2952,7 +3266,7 @@ fn main() {
                         );
                     }
                 } else {
-                    println!("CAPTURED: {} (windowId={}, method={}, focusRestored={})", out_path, wid, method, restored);
+                    println!("CAPTURED: {} (windowId={}, method={}, focusRestored=false)", out_path, wid, method);
                     if !ocr_text.is_empty() {
                         println!("--- MACOS_OCR ---");
                         println!("{}", ocr_text.trim());
