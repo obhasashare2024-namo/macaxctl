@@ -159,3 +159,10 @@ See full list in [packages/SHA256SUMS.txt](packages/SHA256SUMS.txt).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+## Contributors & Acknowledgments
+
+- **[obhasashare2024-namo](https://github.com/obhasashare2024-namo)** — Project Lead & Maintainer
+- **Google Gemini & Anthropic Claude** — AI Engineering Collaborators (`Co-authored-by: Gemini`, `Co-authored-by: Claude`)
