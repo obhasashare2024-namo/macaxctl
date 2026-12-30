@@ -1,6 +1,10 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::collections::HashSet;
+mod json;
+mod mcp;
+mod som;
+
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{c_char, c_double, c_float, c_int, c_long, c_void, CStr, CString};
 use std::fs::{self};
@@ -134,7 +138,10 @@ extern "C" {
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: c_float) -> AXError;
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> AXError;
+    fn AXUIElementIsAttributeSettable(element: AXUIElementRef, attribute: CFStringRef, settable: *mut Boolean) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
+    fn getuid() -> u32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> Boolean;
 
@@ -188,6 +195,7 @@ enum ExitCode {
     Uncertain = 13,
     PolicyBlocked = 14,
     ConfirmationRequired = 15,
+    StaleElement = 16,
 }
 
 // MARK: - Objective-C & CoreFoundation Helpers
@@ -422,9 +430,51 @@ unsafe fn ax_children(el: AXUIElementRef, attr: &str) -> Vec<AXUIElementRef> {
 }
 
 unsafe fn ax_press(el: AXUIElementRef) -> AXError {
-    let act = cfstr("AXPress");
+    ax_perform(el, "AXPress")
+}
+
+unsafe fn ax_perform(el: AXUIElementRef, action: &str) -> AXError {
+    let act = cfstr(action);
     let err = AXUIElementPerformAction(el, act);
     CFRelease(act);
+    err
+}
+
+unsafe fn ax_action_names(el: AXUIElementRef) -> Vec<String> {
+    let mut arr: CFArrayRef = ptr::null();
+    if AXUIElementCopyActionNames(el, &mut arr) != K_AX_ERROR_SUCCESS || arr.is_null() {
+        return Vec::new();
+    }
+    let count = CFArrayGetCount(arr);
+    let mut out = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let item = CFArrayGetValueAtIndex(arr, i) as CFStringRef;
+        if !item.is_null() {
+            if let Some(s) = from_cfstr(item) {
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    CFRelease(arr);
+    out
+}
+
+unsafe fn ax_is_settable(el: AXUIElementRef, attr: &str) -> bool {
+    let k = cfstr(attr);
+    let mut settable: Boolean = 0;
+    let err = AXUIElementIsAttributeSettable(el, k, &mut settable);
+    CFRelease(k);
+    err == K_AX_ERROR_SUCCESS && settable != 0
+}
+
+unsafe fn ax_set_str(el: AXUIElementRef, attr: &str, val: &str) -> AXError {
+    let k = cfstr(attr);
+    let v = cfstr(val);
+    let err = AXUIElementSetAttributeValue(el, k, v);
+    CFRelease(v);
+    CFRelease(k);
     err
 }
 
@@ -498,11 +548,16 @@ impl WinInfo {
 
 #[derive(Clone)]
 struct AXItem {
+    index: usize,
+    path: String,
     depth: usize,
     role: String,
+    identifier: String,
     title: String,
     desc: String,
     value: String,
+    enabled: bool,
+    focused: bool,
     x: i32,
     y: i32,
     width: i32,
@@ -514,12 +569,17 @@ struct AXItem {
 impl AXItem {
     fn to_json(&self) -> String {
         format!(
-            "{{\"depth\":{},\"role\":{},\"title\":{},\"desc\":{},\"value\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"midX\":{},\"midY\":{}}}",
+            "{{\"index\":{},\"path\":{},\"depth\":{},\"role\":{},\"identifier\":{},\"title\":{},\"desc\":{},\"value\":{},\"enabled\":{},\"focused\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"midX\":{},\"midY\":{}}}",
+            self.index,
+            json_escape(&self.path),
             self.depth,
             json_escape(&self.role),
+            json_escape(&self.identifier),
             json_escape(&self.title),
             json_escape(&self.desc),
             json_escape(&self.value),
+            self.enabled,
+            self.focused,
             self.x,
             self.y,
             self.width,
@@ -1289,10 +1349,81 @@ unsafe fn collect_roots(ax_app: AXUIElementRef, scope: &str) -> Vec<AXUIElementR
     roots
 }
 
+unsafe fn find_window_by_id(app_name: Option<&str>, wid: i32) -> Option<WinInfo> {
+    list_visible_windows(app_name, true)
+        .into_iter()
+        .find(|w| w.window_id == wid)
+        .or_else(|| {
+            list_visible_windows(None, true)
+                .into_iter()
+                .find(|w| w.window_id == wid)
+        })
+}
+
+fn parse_window_id(args: &[String]) -> Option<i32> {
+    flag_val(args, "--window-id").and_then(|s| s.parse::<i32>().ok())
+}
+
+unsafe fn resolve_target_window(app_name: &str, args: &[String]) -> Option<WinInfo> {
+    if let Some(wid) = parse_window_id(args) {
+        let found = find_window_by_id(Some(app_name), wid);
+        if found.is_none() {
+            eprintln!("ERROR: 找不到 windowId={} 對應的可見視窗", wid);
+            process::exit(ExitCode::NotFound as i32);
+        }
+        return found;
+    }
+    None
+}
+
+unsafe fn collect_roots_for_window(ax_app: AXUIElementRef, scope: &str, target_win: Option<&WinInfo>) -> Vec<AXUIElementRef> {
+    let Some(tw) = target_win else {
+        return collect_roots(ax_app, scope);
+    };
+    let mut matched = Vec::new();
+    let mut seen: Vec<AXUIElementRef> = Vec::new();
+    let mut candidates = ax_children(ax_app, "AXWindows");
+    if let Some(fw) = ax_attr(ax_app, "AXFocusedWindow") {
+        candidates.push(fw);
+    }
+    for w in candidates {
+        let mut is_dup = false;
+        for &s in &seen {
+            if CFEqual(w, s) != 0 {
+                is_dup = true;
+                break;
+            }
+        }
+        if is_dup {
+            CFRelease(w);
+            continue;
+        }
+        let r = ax_rect(w);
+        let rect_match = r.size.width > 0.0
+            && (r.origin.x - tw.x).abs() <= 8.0
+            && (r.origin.y - tw.y).abs() <= 8.0
+            && (r.size.width - tw.width).abs() <= 8.0
+            && (r.size.height - tw.height).abs() <= 8.0;
+        let title_match = !tw.title.is_empty() && ax_str(w, "AXTitle") == tw.title;
+        if rect_match || title_match {
+            seen.push(w);
+            matched.push(w);
+        } else {
+            CFRelease(w);
+        }
+    }
+    if matched.is_empty() {
+        collect_roots(ax_app, scope)
+    } else {
+        matched
+    }
+}
+
 const MAX_AX_NODES: usize = 5000;
 
 unsafe fn walk_ax_inner(
     el: AXUIElementRef,
+    path: &str,
     depth: usize,
     max_depth: usize,
     roles: Option<&HashSet<String>>,
@@ -1300,6 +1431,7 @@ unsafe fn walk_ax_inner(
     min_y: f64,
     require_rect: bool,
     visited: &mut usize,
+    seq_idx: &mut usize,
     out: &mut Vec<(AXUIElementRef, AXItem)>,
 ) {
     if depth > max_depth || *visited >= MAX_AX_NODES {
@@ -1307,10 +1439,11 @@ unsafe fn walk_ax_inner(
     }
     *visited += 1;
     let role = ax_str(el, "AXRole");
+    let identifier = ax_str(el, "AXIdentifier");
     let title = ax_str(el, "AXTitle");
     let desc = ax_str(el, "AXDescription");
     let val = ax_str(el, "AXValue");
-    let combined = format!("{} {} {}", title, desc, val).trim().to_string();
+    let combined = format!("{} {} {} {}", title, desc, val, identifier).trim().to_string();
 
     let role_ok = roles.map(|rs| rs.contains(&role)).unwrap_or(true);
     if role_ok && !combined.is_empty() {
@@ -1318,20 +1451,29 @@ unsafe fn walk_ax_inner(
         let has_geom = r.size.width > 0.0 && r.size.height > 0.0;
         let pass_geom = !require_rect || (r.origin.y >= min_y && has_geom);
         if pass_geom {
+            *seq_idx += 1;
+            let cur_idx = *seq_idx;
             let match_q = query_lower
                 .map(|ql| combined.to_lowercase().contains(ql))
                 .unwrap_or(true);
             if match_q {
+                let enabled = ax_bool(el, "AXEnabled").unwrap_or(true);
+                let focused = ax_bool(el, "AXFocused").unwrap_or(false);
                 CFRetain(el);
                 let val_trunc: String = val.chars().take(240).collect();
                 out.push((
                     el,
                     AXItem {
+                        index: cur_idx,
+                        path: path.to_string(),
                         depth,
                         role,
+                        identifier,
                         title,
                         desc,
                         value: val_trunc,
+                        enabled,
+                        focused,
                         x: r.origin.x as i32,
                         y: r.origin.y as i32,
                         width: r.size.width as i32,
@@ -1344,9 +1486,10 @@ unsafe fn walk_ax_inner(
         }
     }
 
-    for child in ax_children(el, "AXChildren") {
+    for (ci, child) in ax_children(el, "AXChildren").into_iter().enumerate() {
         if *visited < MAX_AX_NODES {
-            walk_ax_inner(child, depth + 1, max_depth, roles, query_lower, min_y, require_rect, visited, out);
+            let cpath = if path.is_empty() { ci.to_string() } else { format!("{}/{}", path, ci) };
+            walk_ax_inner(child, &cpath, depth + 1, max_depth, roles, query_lower, min_y, require_rect, visited, seq_idx, out);
         }
         CFRelease(child);
     }
@@ -1362,9 +1505,24 @@ unsafe fn walk_ax(
     require_rect: bool,
     out: &mut Vec<(AXUIElementRef, AXItem)>,
 ) {
+    walk_ax_with_root(el, "0", depth, max_depth, roles, query, min_y, require_rect, &mut 0usize, out);
+}
+
+unsafe fn walk_ax_with_root(
+    el: AXUIElementRef,
+    root_prefix: &str,
+    depth: usize,
+    max_depth: usize,
+    roles: Option<&HashSet<String>>,
+    query: Option<&str>,
+    min_y: f64,
+    require_rect: bool,
+    seq_idx: &mut usize,
+    out: &mut Vec<(AXUIElementRef, AXItem)>,
+) {
     let ql = query.map(|q| q.to_lowercase());
     let mut visited = 0usize;
-    walk_ax_inner(el, depth, max_depth, roles, ql.as_deref(), min_y, require_rect, &mut visited, out);
+    walk_ax_inner(el, root_prefix, depth, max_depth, roles, ql.as_deref(), min_y, require_rect, &mut visited, seq_idx, out);
 }
 
 fn free_ax_matches(matches: Vec<(AXUIElementRef, AXItem)>) {
@@ -1772,6 +1930,379 @@ unsafe fn capture_image(win: Option<&WinInfo>, bounds_mode: bool, full_mode: boo
     }
 }
 
+fn parse_rect_arg(s: &str) -> Option<CGRect> {
+    let raw: Vec<&str> = s.split(',').collect();
+    if raw.len() != 4 {
+        return None;
+    }
+    let mut parts = [0.0f64; 4];
+    for (i, tok) in raw.iter().enumerate() {
+        let v = tok.trim().parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        parts[i] = v;
+    }
+    if !(parts[2] > 0.0 && parts[3] > 0.0) {
+        return None;
+    }
+    Some(CGRect {
+        origin: CGPoint { x: parts[0], y: parts[1] },
+        size: CGSize { width: parts[2], height: parts[3] },
+    })
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv1a_str(s: &str) -> u64 {
+    fnv1a_bytes(s.as_bytes())
+}
+
+fn fnv1a_file_hash(path: &str) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    Some(fnv1a_bytes(&bytes))
+}
+
+fn sanitize_tsv_cell(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+fn snap_file_path(pid: i32, wid: i32) -> String {
+    let uid = unsafe { getuid() };
+    format!("/tmp/macaxctl-snap-{}-{}-{}.tsv", uid, pid, wid)
+}
+
+fn diff_cache_path(pid: i32, wid: i32) -> String {
+    let uid = unsafe { getuid() };
+    format!("/tmp/macaxctl-tree-{}-{}-{}.cache", uid, pid, wid)
+}
+
+fn atomic_write_0600(path: &str, content: &str) {
+    let tmp = format!("{}.tmp.{}", path, process::id());
+    if fs::write(&tmp, content.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn save_tree_snapshot(pid: i32, wid: i32, items: &[AXItem]) {
+    let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut out = format!("#ts={}\n", now_epoch);
+    for it in items {
+        let th = fnv1a_str(&it.title);
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\n",
+            it.index,
+            sanitize_tsv_cell(&it.path),
+            sanitize_tsv_cell(&it.role),
+            sanitize_tsv_cell(&it.identifier),
+            th,
+            it.x,
+            it.y,
+            it.width,
+            it.height
+        ));
+    }
+    atomic_write_0600(&snap_file_path(pid, wid), &out);
+}
+
+#[derive(Clone)]
+struct SnapEntry {
+    index: usize,
+    path: String,
+    role: String,
+    identifier: String,
+    title_hash: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn parse_tree_snapshot_str(raw: &str, now_secs: u64, max_age_secs: u64) -> Result<Vec<SnapEntry>, &'static str> {
+    let mut lines = raw.lines();
+    let header = lines.next().ok_or("snapshot_empty")?;
+    let ts_s = header.strip_prefix("#ts=").ok_or("snapshot_invalid_header")?;
+    let ts = ts_s.trim().parse::<u64>().map_err(|_| "snapshot_invalid_header")?;
+    if ts == 0 || now_secs.saturating_sub(ts) > max_age_secs || ts.saturating_sub(now_secs) > max_age_secs {
+        return Err("snapshot_expired");
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let Ok(index) = cols[0].parse::<usize>() else { continue; };
+        let title_hash = u64::from_str_radix(cols[4], 16).unwrap_or(0);
+        out.push(SnapEntry {
+            index,
+            path: cols[1].to_string(),
+            role: cols[2].to_string(),
+            identifier: cols[3].to_string(),
+            title_hash,
+            x: cols[5].parse().unwrap_or(0),
+            y: cols[6].parse().unwrap_or(0),
+            w: cols[7].parse().unwrap_or(0),
+            h: cols[8].parse().unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn load_tree_snapshot(pid: i32, wid: i32, max_age_secs: u64) -> Result<Vec<SnapEntry>, &'static str> {
+    let p = snap_file_path(pid, wid);
+    let raw = fs::read_to_string(&p).map_err(|_| "snapshot_missing")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    parse_tree_snapshot_str(&raw, now, max_age_secs)
+}
+
+unsafe fn navigate_by_ordinal_path(roots: &[AXUIElementRef], path: &str) -> Option<AXUIElementRef> {
+    let mut parts = path.split('/').filter_map(|s| s.parse::<usize>().ok());
+    let root_idx = parts.next()?;
+    let &root = roots.get(root_idx)?;
+    CFRetain(root);
+    let mut cur = root;
+    for child_idx in parts {
+        let children = ax_children(cur, "AXChildren");
+        if child_idx >= children.len() {
+            for c in children {
+                CFRelease(c);
+            }
+            CFRelease(cur);
+            return None;
+        }
+        let next = children[child_idx];
+        CFRetain(next);
+        for c in children {
+            CFRelease(c);
+        }
+        CFRelease(cur);
+        cur = next;
+    }
+    Some(cur)
+}
+
+unsafe fn ax_item_from_ref(el: AXUIElementRef, index: usize, path: &str) -> AXItem {
+    let role = ax_str(el, "AXRole");
+    let identifier = ax_str(el, "AXIdentifier");
+    let title = ax_str(el, "AXTitle");
+    let desc = ax_str(el, "AXDescription");
+    let val = ax_str(el, "AXValue").chars().take(240).collect();
+    let enabled = ax_bool(el, "AXEnabled").unwrap_or(true);
+    let focused = ax_bool(el, "AXFocused").unwrap_or(false);
+    let r = ax_rect(el);
+    AXItem {
+        index,
+        path: path.to_string(),
+        depth: path.split('/').count().saturating_sub(1),
+        role,
+        identifier,
+        title,
+        desc,
+        value: val,
+        enabled,
+        focused,
+        x: r.origin.x as i32,
+        y: r.origin.y as i32,
+        width: r.size.width as i32,
+        height: r.size.height as i32,
+        mid_x: r.mid_x(),
+        mid_y: r.mid_y(),
+    }
+}
+
+unsafe fn resolve_element_by_index(
+    ax_app: AXUIElementRef,
+    scope: &str,
+    target_win: Option<&WinInfo>,
+    pid: i32,
+    wid: i32,
+    elem_idx: usize,
+) -> Result<(AXUIElementRef, AXItem), &'static str> {
+    let entries = load_tree_snapshot(pid, wid, 30)?;
+    let entry = entries.into_iter().find(|e| e.index == elem_idx).ok_or("index_not_in_snapshot")?;
+    let roots = collect_roots_for_window(ax_app, scope, target_win);
+    let el_opt = navigate_by_ordinal_path(&roots, &entry.path);
+    for r in roots {
+        CFRelease(r);
+    }
+    let el = el_opt.ok_or("stale_path_unreachable")?;
+    let item = ax_item_from_ref(el, entry.index, &entry.path);
+    let th = fnv1a_str(&item.title);
+    let dx = (item.x - entry.x).abs();
+    let dy = (item.y - entry.y).abs();
+    if item.role != entry.role
+        || (!entry.identifier.is_empty() && item.identifier != entry.identifier)
+        || (entry.identifier.is_empty() && th != entry.title_hash)
+        || dx > 48
+        || dy > 48
+    {
+        CFRelease(el);
+        return Err("stale_element_mismatch");
+    }
+    Ok((el, item))
+}
+
+fn item_hashes(it: &AXItem, concealed: bool) -> (u64, u64) {
+    let id_h = fnv1a_str(&format!("{}|{}|{}|{}", it.path, it.role, it.identifier, it.title));
+    let safe_val = if concealed || it.role == "AXSecureTextField" {
+        "<redacted>".to_string()
+    } else {
+        it.value.clone()
+    };
+    let rx = it.x / 4;
+    let ry = it.y / 4;
+    let st_h = fnv1a_str(&format!("{}|{}|{}|{},{}", safe_val, it.enabled, it.focused, rx, ry));
+    (id_h, st_h)
+}
+
+fn compute_and_save_tree_diff(pid: i32, wid: i32, items: &[AXItem], concealed: bool) -> String {
+    let cpath = diff_cache_path(pid, wid);
+    let mut prev_map: HashMap<u64, (usize, u64)> = HashMap::new();
+    let mut has_prev = false;
+    if let Ok(raw) = fs::read_to_string(&cpath) {
+        for line in raw.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 3 {
+                if let (Ok(idx), Ok(ih), Ok(sh)) = (
+                    cols[0].parse::<usize>(),
+                    u64::from_str_radix(cols[1], 16),
+                    u64::from_str_radix(cols[2], 16),
+                ) {
+                    prev_map.insert(ih, (idx, sh));
+                    has_prev = true;
+                }
+            }
+        }
+    }
+
+    let mut next_cache = String::new();
+    let mut cur_ids: HashSet<u64> = HashSet::with_capacity(items.len());
+    let mut added: Vec<String> = Vec::new();
+    let mut modified: Vec<String> = Vec::new();
+    for it in items {
+        let (ih, sh) = item_hashes(it, concealed);
+        cur_ids.insert(ih);
+        next_cache.push_str(&format!("{}\t{:016x}\t{:016x}\n", it.index, ih, sh));
+        if has_prev {
+            match prev_map.get(&ih) {
+                None => added.push(it.to_json()),
+                Some(&(_, old_sh)) if old_sh != sh => modified.push(it.to_json()),
+                _ => {}
+            }
+        }
+    }
+    atomic_write_0600(&cpath, &next_cache);
+
+    if !has_prev {
+        let arr: Vec<String> = items.iter().map(|it| it.to_json()).collect();
+        return format!("{{\"treeDiff\":false,\"changed\":true,\"count\":{},\"items\":[{}]}}", items.len(), arr.join(","));
+    }
+
+    let mut removed_idxs: Vec<usize> = prev_map
+        .iter()
+        .filter(|(ih, _)| !cur_ids.contains(ih))
+        .map(|(_, (idx, _))| *idx)
+        .collect();
+    removed_idxs.sort_unstable();
+    let mut removed_ranges: Vec<String> = Vec::new();
+    let mut ri = 0;
+    while ri < removed_idxs.len() {
+        let start = removed_idxs[ri];
+        let mut end = start;
+        while ri + 1 < removed_idxs.len() && removed_idxs[ri + 1] == end + 1 {
+            ri += 1;
+            end = removed_idxs[ri];
+        }
+        if start == end {
+            removed_ranges.push(json_escape(&format!("{}", start)));
+        } else {
+            removed_ranges.push(json_escape(&format!("{}..{}", start, end)));
+        }
+        ri += 1;
+    }
+
+    let changed = !added.is_empty() || !modified.is_empty() || !removed_ranges.is_empty();
+    let summary = if changed { "Accessibility tree updated" } else { "No change in the accessibility tree" };
+    format!(
+        "{{\"treeDiff\":true,\"changed\":{},\"summary\":{},\"added\":[{}],\"modified\":[{}],\"removed\":[{}]}}",
+        changed,
+        json_escape(summary),
+        added.join(","),
+        modified.join(","),
+        removed_ranges.join(",")
+    )
+}
+
+unsafe fn resolve_region_rect(base: CGRect, win: Option<&WinInfo>, region: CGRect) -> CGRect {
+    let abs = if let Some(w) = win {
+        if region.origin.x >= w.x && region.origin.y >= w.y
+            && region.origin.x < w.x + w.width && region.origin.y < w.y + w.height
+        {
+            region
+        } else {
+            CGRect {
+                origin: CGPoint { x: w.x + region.origin.x, y: w.y + region.origin.y },
+                size: region.size,
+            }
+        }
+    } else {
+        region
+    };
+    let x0 = abs.origin.x.max(base.origin.x);
+    let y0 = abs.origin.y.max(base.origin.y);
+    let x1 = (abs.origin.x + abs.size.width).min(base.origin.x + base.size.width);
+    let y1 = (abs.origin.y + abs.size.height).min(base.origin.y + base.size.height);
+    CGRect {
+        origin: CGPoint { x: x0, y: y0 },
+        size: CGSize { width: (x1 - x0).max(1.0), height: (y1 - y0).max(1.0) },
+    }
+}
+
+unsafe fn capture_region_image(
+    win: Option<&WinInfo>,
+    region: Option<CGRect>,
+    bounds_mode: bool,
+    full_mode: bool,
+    out_path: &str,
+) -> (bool, &'static str, CGRect) {
+    let base = target_frame_for_capture(win, bounds_mode, full_mode);
+    if let Some(reg) = region {
+        if CGPreflightScreenCaptureAccess() == 0 {
+            return (false, "no_screen_recording_permission", base);
+        }
+        let crop = resolve_region_rect(base, win, reg);
+        let rect_arg = format!(
+            "{},{},{},{}",
+            crop.origin.x.round() as i32,
+            crop.origin.y.round() as i32,
+            crop.size.width.round() as i32,
+            crop.size.height.round() as i32
+        );
+        match Command::new("/usr/sbin/screencapture").args(["-x", "-R", &rect_arg, out_path]).status() {
+            Ok(st) if st.success() => {
+                let _ = fs::set_permissions(out_path, fs::Permissions::from_mode(0o600));
+                return (true, "screencapture_region", crop);
+            }
+            _ => return (false, "screencapture_failed", crop),
+        }
+    }
+    let (ok, method) = capture_image(win, bounds_mode, full_mode, out_path);
+    (ok, method, base)
+}
+
 unsafe fn recognize_ocr_boxes(image_path: &str, frame: CGRect) -> (String, Vec<OCRBox>) {
     let pool = msg_id(msg_id(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
     let path_ns = nsstring(image_path);
@@ -1865,15 +2396,54 @@ unsafe fn target_frame(win: Option<&WinInfo>, full_mode: bool) -> CGRect {
 
 // MARK: - CLI Utilities
 
+fn flag_vals<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    let eq_prefix = format!("{}=", flag);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(val) = a.strip_prefix(&eq_prefix) {
+            out.push(val);
+            i += 1;
+        } else if a == flag {
+            if let Some(next) = args.get(i + 1) {
+                out.push(next.as_str());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+    flag_vals(args, flag).into_iter().next()
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn detect_banned_focus_flag(args: &[String]) -> Option<&'static str> {
+    if has_flag(args, "--force-focus") {
+        Some("--force-focus")
+    } else if has_flag(args, "--no-restore-focus") {
+        Some("--no-restore-focus")
+    } else if has_flag(args, "--activate") {
+        Some("--activate")
+    } else if flag_vals(args, "--focus").iter().any(|v| v.trim().eq_ignore_ascii_case("always")) {
+        Some("--focus always")
+    } else if flag_vals(args, "--mode").iter().any(|v| v.trim().eq_ignore_ascii_case("cgevent")) {
+        Some("--mode cgevent")
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FocusMode {
     Never,
     Fallback,
@@ -1884,7 +2454,7 @@ fn resolve_focus_mode(args: &[String]) -> FocusMode {
         return FocusMode::Never;
     }
     if let Some(f) = flag_val(args, "--focus") {
-        return match f.to_lowercase().as_str() {
+        return match f.trim().to_lowercase().as_str() {
             "fallback" | "auto" => FocusMode::Fallback,
             _ => FocusMode::Never,
         };
@@ -1923,20 +2493,21 @@ struct PolicyConfig {
     deny_bundles: HashSet<String>,
     safety_guard: bool,
     safety_ack: Option<String>,
+    concealed: bool,
     intent: Option<String>,
     audit_log: Option<String>,
 }
 
 fn parse_policy_config(args: &[String]) -> PolicyConfig {
     let mut deny_actions: HashSet<String> = HashSet::new();
-    if let Some(v) = flag_val(args, "--deny-actions") {
+    for v in flag_vals(args, "--deny-actions") {
         for item in v.split(',') {
             let t = item.trim().to_lowercase();
             if !t.is_empty() { deny_actions.insert(t); }
         }
     }
     let mut allow_bundles: HashSet<String> = HashSet::new();
-    if let Some(v) = flag_val(args, "--allow-bundle") {
+    for v in flag_vals(args, "--allow-bundle") {
         for item in v.split(',') {
             let t = item.trim().to_lowercase();
             if !t.is_empty() { allow_bundles.insert(t); }
@@ -1949,7 +2520,7 @@ fn parse_policy_config(args: &[String]) -> PolicyConfig {
         "com.bitwarden.",
         "com.agilebits.",
     ].iter().map(|s| s.to_string()).collect();
-    if let Some(v) = flag_val(args, "--deny-bundle") {
+    for v in flag_vals(args, "--deny-bundle") {
         for item in v.split(',') {
             let t = item.trim().to_lowercase();
             if !t.is_empty() { deny_bundles.insert(t); }
@@ -1968,6 +2539,7 @@ fn parse_policy_config(args: &[String]) -> PolicyConfig {
         deny_bundles,
         safety_guard,
         safety_ack: flag_val(args, "--safety-ack").map(|s| s.to_string()),
+        concealed: has_flag(args, "--concealed"),
         intent: flag_val(args, "--intent").map(|s| s.to_string()),
         audit_log,
     }
@@ -1985,12 +2557,17 @@ fn append_audit_log(
     let Some(ref path) = cfg.audit_log else { return; };
     use std::io::Write;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let safe_intent = if cfg.concealed || safety_decision == "acknowledged_sensitive" {
+        "[REDACTED_CONCEALED]"
+    } else {
+        cfg.intent.as_deref().unwrap_or("")
+    };
     let line = format!(
         "{{\"ts\":{},\"cmd\":{},\"app\":{},\"intent\":{},\"method\":{},\"focusRestored\":{},\"safetyDecision\":{},\"exitCode\":{}}}\n",
         ts,
         json_escape(cmd),
         json_escape(app_name.unwrap_or("")),
-        json_escape(cfg.intent.as_deref().unwrap_or("")),
+        json_escape(safe_intent),
         json_escape(method),
         focus_restored,
         json_escape(safety_decision),
@@ -2003,9 +2580,9 @@ fn append_audit_log(
 }
 
 fn bundle_pattern_matches(bid: &str, pat: &str) -> bool {
-    let b = bid.to_lowercase();
+    let b = bid.trim().to_lowercase();
     let p = pat.trim().to_lowercase();
-    if p.is_empty() || b.is_empty() {
+    if p.is_empty() || b.is_empty() || p.trim_matches('.').is_empty() {
         return false;
     }
     if b == p {
@@ -2068,7 +2645,7 @@ unsafe fn enforce_screen_no_denied_bundles(cmd: &str, cfg: &PolicyConfig) {
 }
 
 fn enforce_capability_and_bundle_ex(cmd: &str, app: Option<&AppInfo>, cfg: &PolicyConfig, force_mutating: bool) {
-    let mutating = force_mutating || matches!(cmd, "click" | "key" | "paste" | "menu" | "scroll");
+    let mutating = force_mutating || matches!(cmd, "click" | "key" | "paste" | "menu" | "scroll" | "set-value" | "action" | "launch-app");
     if mutating && (cfg.read_only || cfg.deny_actions.contains(cmd)) {
         let reason = if cfg.read_only { "read_only_mode" } else { "action_denied_by_policy" };
         println!("{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":{},\"cmd\":{}}}", json_escape(reason), json_escape(cmd));
@@ -2187,15 +2764,20 @@ fn print_usage() {
 用法:
   macaxctl doctor  [--app <AppName>] [--json]
   macaxctl status  [--app <AppName>] [--all-spaces] [--json]
-  macaxctl tree    --app <AppName> [--role AXButton,AXLink,AXStaticText,AXTextField] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--json]
-  macaxctl click   (--app <AppName> (--title <text> | --ocr-text <text>) [--focus never|fallback] [--allow-focus-fallback] ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --app <AppName> --x <x> --y <y>) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
+  macaxctl tree    --app <AppName> [--window-id <wid>] [--element-index <n>] [--max-elements <n>] [--diff] [--full-tree] [--role ...] [--query <text>] [--min-y <px>] [--max-depth <n>] [--scope window|all|menubar] [--json]
+  macaxctl click   (--app <AppName> [--window-id <wid>] (--element-index <n> | --title <text> | --ocr-text <text> | --near-text <anchor> [--dx N] [--dy N]) [--within-box x,y,w,h] [--region x,y,w,h] [--focus never|fallback] [--allow-focus-fallback] ... | --app <AppName> --nx <0..1000> --ny <0..1000> | --app <AppName> --x <x> --y <y>) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--audit-log <path>] [--json]
+  macaxctl set-value --app <AppName> [--window-id <wid>] (--element-index <n> | --title <text> [--contains]) (--value <str> | --stdin) [--concealed] [--intent <str>] [--safety-guard] [--safety-ack <token>] [--json]
+  macaxctl action  --app <AppName> [--window-id <wid>] (--element-index <n> | --title <text> [--contains]) (--action <AX...> | --list-actions) [--intent <str>] [--safety-guard] [--safety-ack <token>] [--json]
   macaxctl key     --app <AppName> --key <name> [--cmd] [--shift] [--opt] [--ctrl] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
                    支援按鍵: a..z, 0..9, enter/return, tab, space, backspace/delete, esc, left/right/up/down, home, end, pageup, pagedown, comma(,), period(.), slash(/), minus(-), equal(=)
-  macaxctl paste   --app <AppName> (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+  macaxctl paste   --app <AppName> [--window-id <wid>] (--text <str> | --stdin) [--title <inputTitle> ...] [--submit] [--restore-clipboard] [--concealed] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
   macaxctl menu    --app <AppName> --path \"選單>項目\" [--delimiter \">\"] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
-  macaxctl scroll  --app <AppName> [--dy <-8>] [--dx <0>] [--repeat <1>] [--x <x> --y <y> | --nx <0..1000> --ny <0..1000>] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
-  macaxctl wait    --app <AppName> (--appear <text> | --disappear <text>) [--role ...] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--json]
-  macaxctl capture --app <AppName> [--out <pngPath>] [--ocr] [--boxes] [--bounds | --full] [--json]
+  macaxctl scroll  --app <AppName> [--window-id <wid>] [--dy <-8>] [--dx <0>] [--repeat <1>] [--x <x> --y <y> | --nx <0..1000> --ny <0..1000>] [--focus never|fallback] [--allow-focus-fallback] [--intent <str>] [--json]
+  macaxctl wait    --app <AppName> [--window-id <wid>] (--appear <text> | --disappear <text> | --enabled <text> | --window-title <text> | --ocr-appear <text> | --ocr-disappear <text>) [--region x,y,w,h] [--role ...] [--scope window|all] [--contains] [--auto-press \"一律允許,允許\"] [--timeout 45] [--interval 2] [--tail 25] [--capture-out <pngPath>] [--json]
+  macaxctl capture --app <AppName> [--window-id <wid>] [--region x,y,w,h] [--out <pngPath>] [--ocr] [--boxes] [--annotated[=hybrid|ax|ocr]] [--max-marks <60>] [--bounds | --full] [--json]
+  macaxctl launch-app --app <AppName|BundleId> [--json]
+  macaxctl schema  [--read-only] [--json]
+  macaxctl mcp     [--read-only] [--allow-bundle <pat>] [--deny-bundle <pat>] [--audit-log <path>]
 說明:
   預設一律為非奪焦 (never)；已禁用 --force-focus / --no-restore-focus / --focus always / --mode cgevent / --activate。"
     );
@@ -2211,24 +2793,20 @@ fn main() {
     }
     let cmd = args[0].as_str();
     let as_json = has_flag(&args, "--json");
+    if cmd == "schema" {
+        let ro = has_flag(&args, "--read-only");
+        println!("{}", mcp::tools_schema_json(ro));
+        process::exit(ExitCode::Ok as i32);
+    }
+    if cmd == "mcp" {
+        mcp::run_mcp_stdio(&args);
+        process::exit(ExitCode::Ok as i32);
+    }
     let no_auto_fallback = has_flag(&args, "--no-auto-fallback");
     let policy = parse_policy_config(&args);
     enforce_capability_and_bundle(cmd, None, &policy);
 
-    let forced_flag = if has_flag(&args, "--force-focus") {
-        Some("--force-focus")
-    } else if has_flag(&args, "--no-restore-focus") {
-        Some("--no-restore-focus")
-    } else if has_flag(&args, "--activate") {
-        Some("--activate")
-    } else if flag_val(&args, "--focus").map(|v| v.eq_ignore_ascii_case("always")).unwrap_or(false) {
-        Some("--focus always")
-    } else if flag_val(&args, "--mode").map(|v| v.eq_ignore_ascii_case("cgevent")).unwrap_or(false) {
-        Some("--mode cgevent")
-    } else {
-        None
-    };
-    if let Some(bad) = forced_flag {
+    if let Some(bad) = detect_banned_focus_flag(&args) {
         if as_json {
             println!(
                 "{{\"ok\":false,\"safetyDecision\":\"blocked\",\"reason\":\"forced_focus_disabled\",\"flag\":{},\"cmd\":{}}}",
@@ -2240,8 +2818,8 @@ fn main() {
         append_audit_log(&policy, cmd, flag_val(&args, "--app"), "forced_focus_blocked", false, "blocked", ExitCode::PolicyBlocked as i32);
         process::exit(ExitCode::PolicyBlocked as i32);
     }
-    if let Some(f) = flag_val(&args, "--focus") {
-        let low = f.to_lowercase();
+    for f in flag_vals(&args, "--focus") {
+        let low = f.trim().to_lowercase();
         if !matches!(low.as_str(), "never" | "fallback" | "auto") {
             eprintln!("ERROR: 不支援的 --focus 值 '{}'（僅允許 never | fallback | auto）", f);
             process::exit(ExitCode::Error as i32);
@@ -2326,25 +2904,91 @@ fn main() {
                 let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXLink,AXStaticText,AXTextField");
                 let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
                 let query = flag_val(&args, "--query");
-                let top_win = visible_main_windows(app_name).into_iter().next();
-                let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y));
+                let target_win = resolve_target_window(app_name, &args);
+                let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                let wid = top_win.as_ref().map(|w| w.window_id).unwrap_or(0);
+                let min_y = if target_win.is_some() && flag_val(&args, "--min-y").is_none() {
+                    0.0
+                } else {
+                    default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y))
+                };
                 let max_depth = flag_val(&args, "--max-depth").and_then(|s| s.parse().ok()).unwrap_or(38usize).min(64);
+                let max_elems = flag_val(&args, "--max-elements").and_then(|s| s.parse::<usize>().ok());
+                let drill_idx = flag_val(&args, "--element-index").and_then(|s| s.parse::<usize>().ok());
+                let want_diff = has_flag(&args, "--diff") && !has_flag(&args, "--full-tree");
+                let concealed = has_flag(&args, "--concealed");
                 let require_rect = scope != "menubar";
 
                 let mut found = Vec::new();
-                for root in collect_roots(ax_app, scope) {
-                    walk_ax(root, 0, max_depth, Some(&roles), query, min_y, require_rect, &mut found);
-                    CFRelease(root);
-                }
-                if as_json {
-                    let arr: Vec<String> = found.iter().map(|(_, it)| it.to_json()).collect();
-                    println!("[{}]", arr.join(","));
+                if let Some(didx) = drill_idx {
+                    match resolve_element_by_index(ax_app, scope, target_win.as_ref(), app.pid, wid, didx) {
+                        Ok((sub_root, sub_item)) => {
+                            let mut seq = didx.saturating_sub(1);
+                            walk_ax_with_root(sub_root, &sub_item.path, sub_item.depth, sub_item.depth + max_depth, Some(&roles), query, min_y, require_rect, &mut seq, &mut found);
+                            CFRelease(sub_root);
+                        }
+                        Err(reason) => {
+                            if as_json {
+                                println!("{{\"ok\":false,\"reason\":{},\"elementIndex\":{}}}", json_escape(reason), didx);
+                            } else {
+                                eprintln!("ERROR: --element-index {} 無效 ({})", didx, reason);
+                            }
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            process::exit(ExitCode::StaleElement as i32);
+                        }
+                    }
                 } else {
-                    for (_, it) in &found {
+                    let mut seq = 0usize;
+                    let roots = collect_roots_for_window(ax_app, scope, target_win.as_ref());
+                    for (ri, root) in roots.into_iter().enumerate() {
+                        walk_ax_with_root(root, &ri.to_string(), 0, max_depth, Some(&roles), query, min_y, require_rect, &mut seq, &mut found);
+                        CFRelease(root);
+                    }
+                    if found.is_empty() && is_browser_app(Some(&app), app_name) && max_depth < 16 {
+                        thread::sleep(Duration::from_millis(150));
+                        let mut seq2 = 0usize;
+                        let roots2 = collect_roots_for_window(ax_app, scope, target_win.as_ref());
+                        for (ri, root) in roots2.into_iter().enumerate() {
+                            walk_ax_with_root(root, &ri.to_string(), 0, 16, Some(&roles), query, min_y, require_rect, &mut seq2, &mut found);
+                            CFRelease(root);
+                        }
+                    }
+                }
+
+                let all_items: Vec<AXItem> = found.iter().map(|(_, it)| it.clone()).collect();
+                save_tree_snapshot(app.pid, wid, &all_items);
+
+                let total_found = all_items.len();
+                let (shown_items, truncated) = match max_elems {
+                    Some(lim) if all_items.len() > lim => (&all_items[..lim], true),
+                    _ => (&all_items[..], false),
+                };
+
+                if want_diff {
+                    let diff_json = compute_and_save_tree_diff(app.pid, wid, shown_items, concealed);
+                    println!("{}", diff_json);
+                } else if as_json {
+                    let arr: Vec<String> = shown_items.iter().map(|it| it.to_json()).collect();
+                    if truncated {
                         println!(
-                            "d={} {} title={} desc={} val={} rect=({},{},{},{}) mid=({},{})",
-                            it.depth, it.role, it.title, it.desc, it.value, it.x, it.y, it.width, it.height, it.mid_x, it.mid_y
+                            "{{\"ok\":true,\"truncated\":true,\"shown\":{},\"total\":{},\"items\":[{}]}}",
+                            shown_items.len(),
+                            total_found,
+                            arr.join(",")
                         );
+                    } else {
+                        println!("[{}]", arr.join(","));
+                    }
+                } else {
+                    for it in shown_items {
+                        println!(
+                            "[{}] d={} {} id={} enabled={} title={} desc={} val={} rect=({},{},{},{}) mid=({},{})",
+                            it.index, it.depth, it.role, it.identifier, it.enabled, it.title, it.desc, it.value, it.x, it.y, it.width, it.height, it.mid_x, it.mid_y
+                        );
+                    }
+                    if truncated {
+                        println!("... {} more not shown (snapshot limit)", total_found - shown_items.len());
                     }
                 }
                 free_ax_matches(found);
@@ -2362,10 +3006,12 @@ fn main() {
                         eprintln!("ERROR: --nx/--ny 需要配合 --app <AppName> 綁定視窗矩形");
                         process::exit(ExitCode::Error as i32);
                     };
-                    let win = visible_main_windows(app_name).into_iter().next().or_else(|| {
-                        list_visible_windows(Some(app_name), false)
-                            .into_iter()
-                            .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                    let win = resolve_target_window(app_name, &args).or_else(|| {
+                        visible_main_windows(app_name).into_iter().next().or_else(|| {
+                            list_visible_windows(Some(app_name), false)
+                                .into_iter()
+                                .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                        })
                     });
                     let frame = target_frame(win.as_ref(), win.is_none());
                     let nx_c = nx.clamp(0.0, 1000.0);
@@ -2435,10 +3081,89 @@ fn main() {
                     process::exit(ExitCode::Ok as i32);
                 }
 
+                if let Some(idx_str) = flag_val(&args, "--element-index") {
+                    let Some(app_name) = flag_val(&args, "--app") else {
+                        eprintln!("ERROR: --element-index 需要配合 --app <AppName>");
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let Ok(elem_idx) = idx_str.parse::<usize>() else {
+                        eprintln!("ERROR: 無效的 --element-index '{}'", idx_str);
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    let Some(app) = find_app(app_name) else {
+                        eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    enforce_capability_and_bundle(cmd, Some(&app), &policy);
+                    let ax_app = AXUIElementCreateApplication(app.pid);
+                    enable_web_accessibility(ax_app);
+                    let scope = flag_val(&args, "--scope").unwrap_or("window");
+                    let target_win = resolve_target_window(app_name, &args);
+                    let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                    let wid = top_win.as_ref().map(|w| w.window_id).unwrap_or(0);
+                    match resolve_element_by_index(ax_app, scope, target_win.as_ref(), app.pid, wid, elem_idx) {
+                        Ok((el, item)) => {
+                            check_element_safety(cmd, app_name, &item.role, &item.title, &item.desc, &policy);
+                            let err = ax_press(el);
+                            if err == K_AX_ERROR_SUCCESS {
+                                let ps = collect_post_state_json(Some(app_name));
+                                append_audit_log(&policy, cmd, Some(app_name), "axpress_index", false, "allowed", 0);
+                                println!(
+                                    "{{\"ok\":true,\"method\":\"axpress_index\",\"verified\":\"ax_accepted\",\"focusRestored\":false,\"clicked\":{},\"postState\":{}}}",
+                                    item.to_json(),
+                                    ps
+                                );
+                                CFRelease(el);
+                                CFRelease(ax_app);
+                                CFRelease(app.obj);
+                                process::exit(ExitCode::Ok as i32);
+                            }
+                            let fmode = resolve_focus_mode(&args);
+                            if fmode == FocusMode::Never || item.width <= 0 || item.height <= 0 {
+                                CFRelease(el);
+                                CFRelease(ax_app);
+                                CFRelease(app.obj);
+                                eprintln!("ERROR: AXPress 失敗 (err={}) 且處於非奪焦模式", err);
+                                process::exit(ExitCode::FocusFailed as i32);
+                            }
+                            if let Some(code) = prepare_focus_steal(&app, ax_app, true) {
+                                CFRelease(el);
+                                process::exit(code as i32);
+                            }
+                            click_point(item.mid_x, item.mid_y);
+                            let restored = finish_focus_steal();
+                            let ps = collect_post_state_json(Some(app_name));
+                            append_audit_log(&policy, cmd, Some(app_name), "cgevent_index", restored, "allowed", 0);
+                            println!(
+                                "{{\"ok\":true,\"method\":\"cgevent_index\",\"focusRestored\":{},\"clicked\":{},\"postState\":{}}}",
+                                restored,
+                                item.to_json(),
+                                ps
+                            );
+                            CFRelease(el);
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            process::exit(ExitCode::Ok as i32);
+                        }
+                        Err(reason) => {
+                            if as_json {
+                                println!("{{\"ok\":false,\"reason\":{},\"elementIndex\":{}}}", json_escape(reason), elem_idx);
+                            } else {
+                                eprintln!("ERROR: --element-index {} 無效 ({})", elem_idx, reason);
+                            }
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            process::exit(ExitCode::StaleElement as i32);
+                        }
+                    }
+                }
+
+                let near_text = flag_val(&args, "--near-text");
                 let ocr_only = flag_val(&args, "--ocr-text");
-                let title_target = flag_val(&args, "--title").or(ocr_only);
+                let pure_anchor = near_text.is_some() && flag_val(&args, "--title").is_none() && ocr_only.is_none();
+                let title_target = flag_val(&args, "--title").or(ocr_only).or(near_text);
                 let (Some(app_name), Some(target_text)) = (flag_val(&args, "--app"), title_target) else {
-                    eprintln!("ERROR: 需要 (--app + --title/--ocr-text) 或 (--nx + --ny) 或 (--x + --y)");
+                    eprintln!("ERROR: 需要 (--app + --title/--ocr-text/--near-text) 或 (--nx + --ny) 或 (--x + --y)");
                     process::exit(ExitCode::Error as i32);
                 };
                 let Some(app) = find_app(app_name) else {
@@ -2448,30 +3173,38 @@ fn main() {
                 enforce_capability_and_bundle(cmd, Some(&app), &policy);
                 let ax_app = AXUIElementCreateApplication(app.pid);
                 enable_web_accessibility(ax_app);
+                if is_browser_app(Some(&app), app_name) {
+                    thread::sleep(Duration::from_millis(120));
+                }
 
                 let click_mode = flag_val(&args, "--mode").unwrap_or("auto");
                 let fmode = resolve_focus_mode(&args);
                 let scope = flag_val(&args, "--scope").unwrap_or("window");
-                let top_win = visible_main_windows(app_name).into_iter().next();
-                let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y));
+                let target_win = resolve_target_window(app_name, &args);
+                let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                let min_y = if target_win.is_some() && flag_val(&args, "--min-y").is_none() {
+                    0.0
+                } else {
+                    default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, scope, top_win.as_ref().map(|w| w.y))
+                };
                 let contains_match = has_flag(&args, "--contains");
-                let fallback_ocr = has_flag(&args, "--fallback-ocr") || ocr_only.is_some();
+                let fallback_ocr = has_flag(&args, "--fallback-ocr") || ocr_only.is_some() || near_text.is_some();
                 let expect_appear = flag_val(&args, "--expect-appear");
                 let expect_disappear = flag_val(&args, "--expect-disappear");
 
-                if ocr_only.is_none() {
+                if ocr_only.is_none() && !pure_anchor {
                     let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXLink");
                     let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
                     let require_rect = scope != "menubar";
 
                     let mut found = Vec::new();
-                    for root in collect_roots(ax_app, scope) {
+                    for root in collect_roots_for_window(ax_app, scope, target_win.as_ref()) {
                         walk_ax(root, 0, 38, Some(&roles), None, min_y, require_rect, &mut found);
                         CFRelease(root);
                     }
                     if found.is_empty() && is_browser_app(Some(&app), app_name) {
                         thread::sleep(Duration::from_millis(250));
-                        for root in collect_roots(ax_app, scope) {
+                        for root in collect_roots_for_window(ax_app, scope, target_win.as_ref()) {
                             walk_ax(root, 0, 38, Some(&roles), None, min_y, require_rect, &mut found);
                             CFRelease(root);
                         }
@@ -2573,31 +3306,84 @@ fn main() {
                 }
 
                 if fallback_ocr {
-                    let win = visible_main_windows(app_name).into_iter().next().or_else(|| {
-                        list_visible_windows(Some(app_name), false)
-                            .into_iter()
-                            .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                    let win = target_win.clone().or_else(|| {
+                        visible_main_windows(app_name).into_iter().next().or_else(|| {
+                            list_visible_windows(Some(app_name), false)
+                                .into_iter()
+                                .find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
+                        })
                     });
+                    let region_rect = flag_val(&args, "--region").and_then(parse_rect_arg);
+                    let within_box = flag_val(&args, "--within-box").and_then(parse_rect_arg);
+                    let dx_off = flag_val(&args, "--dx").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    let dy_off = flag_val(&args, "--dy").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                     let tmp_dir = default_verify_dir();
                     let _ = fs::create_dir_all(&tmp_dir);
                     let tmp_shot = format!("{}/ocr_click_rs_{}.png", tmp_dir, process::id());
-                    let (cap_ok, _) = capture_image(win.as_ref(), false, win.is_none(), &tmp_shot);
+                    let (cap_ok, _, frame) = capture_region_image(win.as_ref(), region_rect, false, win.is_none(), &tmp_shot);
                     if cap_ok {
-                        let frame = target_frame(win.as_ref(), win.is_none());
                         let (_, boxes) = recognize_ocr_boxes(&tmp_shot, frame);
                         let _ = fs::remove_file(&tmp_shot);
-                        let ocr_matches: Vec<&OCRBox> = boxes
-                            .iter()
-                            .filter(|b| {
-                                b.y >= min_y as i32
-                                    && if contains_match {
-                                        b.text.to_lowercase().contains(&target_text.to_lowercase())
-                                    } else {
-                                        b.text == target_text
-                                    }
+                        let box_ok = |b: &OCRBox| -> bool {
+                            if b.y < min_y as i32 {
+                                return false;
+                            }
+                            if let Some(wb) = within_box {
+                                if b.mid_x < wb.origin.x || b.mid_x > wb.origin.x + wb.size.width
+                                    || b.mid_y < wb.origin.y || b.mid_y > wb.origin.y + wb.size.height
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+                        let anchor_box: Option<&OCRBox> = near_text.and_then(|anch| {
+                            let al = anch.to_lowercase();
+                            let anchs: Vec<&OCRBox> = boxes.iter().filter(|b| box_ok(b) && b.text.to_lowercase().contains(&al)).collect();
+                            select_match(&anchs, &args).copied()
+                        });
+                        let picked_box: Option<OCRBox> = if pure_anchor {
+                            anchor_box.map(|ab| OCRBox {
+                                text: ab.text.clone(),
+                                confidence: ab.confidence,
+                                x: ab.x,
+                                y: ab.y,
+                                width: ab.width,
+                                height: ab.height,
+                                mid_x: ab.mid_x + dx_off,
+                                mid_y: ab.mid_y + dy_off,
                             })
-                            .collect();
-                        if let Some(&hit_box) = select_match(&ocr_matches, &args) {
+                        } else {
+                            let mut ocr_matches: Vec<&OCRBox> = boxes
+                                .iter()
+                                .filter(|b| {
+                                    box_ok(b)
+                                        && if contains_match {
+                                            b.text.to_lowercase().contains(&target_text.to_lowercase())
+                                        } else {
+                                            b.text == target_text
+                                        }
+                                })
+                                .collect();
+                            if let Some(ab) = anchor_box {
+                                ocr_matches.sort_by(|a, b| {
+                                    let da = (a.mid_x - ab.mid_x).powi(2) + (a.mid_y - ab.mid_y).powi(2);
+                                    let db = (b.mid_x - ab.mid_x).powi(2) + (b.mid_y - ab.mid_y).powi(2);
+                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            }
+                            if anchor_box.is_some() && flag_val(&args, "--index").is_none() && !has_flag(&args, "--last") {
+                                ocr_matches.first().map(|&b_ref| b_ref.clone())
+                            } else {
+                                select_match(&ocr_matches, &args).map(|&b_ref| b_ref.clone())
+                            }
+                            .map(|mut hb| {
+                                hb.mid_x += dx_off;
+                                hb.mid_y += dy_off;
+                                hb
+                            })
+                        };
+                        if let Some(hit_box) = picked_box {
                             check_element_safety(cmd, app_name, "AXOCRText", &hit_box.text, "", &policy);
                             if fmode == FocusMode::Never {
                                 if is_browser_app(Some(&app), app_name) {
@@ -2707,6 +3493,223 @@ fn main() {
                 );
             }
 
+            "set-value" => {
+                let Some(app_name) = flag_val(&args, "--app") else {
+                    eprintln!("ERROR: --app 必填");
+                    process::exit(ExitCode::Error as i32);
+                };
+                let raw_val = if let Some(v) = flag_val(&args, "--value") {
+                    v.to_string()
+                } else if has_flag(&args, "--stdin") {
+                    let mut buf = String::new();
+                    let _ = std::io::stdin().read_to_string(&mut buf);
+                    buf
+                } else {
+                    eprintln!("ERROR: 需要 --value <str> 或 --stdin");
+                    process::exit(ExitCode::Error as i32);
+                };
+                let Some(app) = find_app(app_name) else {
+                    eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
+                    process::exit(ExitCode::Error as i32);
+                };
+                enforce_capability_and_bundle(cmd, Some(&app), &policy);
+                let ax_app = AXUIElementCreateApplication(app.pid);
+                enable_web_accessibility(ax_app);
+                let scope = flag_val(&args, "--scope").unwrap_or("window");
+                let target_win = resolve_target_window(app_name, &args);
+                let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                let wid = top_win.as_ref().map(|w| w.window_id).unwrap_or(0);
+                let concealed = has_flag(&args, "--concealed");
+
+                let target_el: Option<(AXUIElementRef, AXItem)> = if let Some(idx_s) = flag_val(&args, "--element-index") {
+                    let Ok(eidx) = idx_s.parse::<usize>() else {
+                        eprintln!("ERROR: 無效的 --element-index '{}'", idx_s);
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    match resolve_element_by_index(ax_app, scope, target_win.as_ref(), app.pid, wid, eidx) {
+                        Ok(pair) => Some(pair),
+                        Err(reason) => {
+                            if as_json {
+                                println!("{{\"ok\":false,\"reason\":{},\"elementIndex\":{}}}", json_escape(reason), eidx);
+                            } else {
+                                eprintln!("ERROR: --element-index {} 無效 ({})", eidx, reason);
+                            }
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            process::exit(ExitCode::StaleElement as i32);
+                        }
+                    }
+                } else if let Some(t) = flag_val(&args, "--title") {
+                    let role_str = flag_val(&args, "--role").unwrap_or("AXTextField,AXTextArea,AXComboBox,AXSearchField");
+                    let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
+                    let contains_match = has_flag(&args, "--contains");
+                    let mut found = Vec::new();
+                    let mut seq = 0usize;
+                    for (ri, r) in collect_roots_for_window(ax_app, scope, target_win.as_ref()).into_iter().enumerate() {
+                        walk_ax_with_root(r, &ri.to_string(), 0, 38, Some(&roles), None, 0.0, false, &mut seq, &mut found);
+                        CFRelease(r);
+                    }
+                    let m: Vec<&(AXUIElementRef, AXItem)> = found.iter().filter(|(_, it)| match_field(it, t, contains_match)).collect();
+                    let picked = select_match(&m, &args).map(|&&(el, ref it)| {
+                        CFRetain(el);
+                        (el, it.clone())
+                    });
+                    free_ax_matches(found);
+                    picked
+                } else {
+                    eprintln!("ERROR: 需要 --element-index <n> 或 --title <text>");
+                    process::exit(ExitCode::Error as i32);
+                };
+
+                let Some((el, item)) = target_el else {
+                    CFRelease(ax_app);
+                    CFRelease(app.obj);
+                    eprintln!("ERROR: 找不到目標可寫入元件");
+                    process::exit(ExitCode::NotFound as i32);
+                };
+
+                check_element_safety(cmd, app_name, &item.role, &item.title, &item.desc, &policy);
+                if !ax_is_settable(el, "AXValue") {
+                    CFRelease(el);
+                    CFRelease(ax_app);
+                    CFRelease(app.obj);
+                    if as_json {
+                        println!("{{\"ok\":false,\"reason\":\"axvalue_not_settable\",\"element\":{}}}", item.to_json());
+                    } else {
+                        eprintln!("ERROR: 元件 {} ({}) 的 AXValue 不可寫入", item.role, item.index);
+                    }
+                    process::exit(ExitCode::Error as i32);
+                }
+                let err = ax_set_str(el, "AXValue", &raw_val);
+                let ok = err == K_AX_ERROR_SUCCESS;
+                let audit_tag = if concealed { "set_value_concealed" } else { "set_value" };
+                append_audit_log(&policy, cmd, Some(app_name), audit_tag, false, if ok { "allowed" } else { "failed" }, if ok { 0 } else { 1 });
+                if as_json {
+                    println!(
+                        "{{\"ok\":{},\"method\":\"ax_set_value\",\"axError\":{},\"chars\":{},\"concealed\":{},\"focusRestored\":false,\"element\":{}}}",
+                        ok,
+                        err,
+                        raw_val.chars().count(),
+                        concealed,
+                        item.to_json()
+                    );
+                } else {
+                    println!("SET_VALUE ok={} err={} chars={}", ok, err, raw_val.chars().count());
+                }
+                CFRelease(el);
+                CFRelease(ax_app);
+                CFRelease(app.obj);
+                process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::Error as i32 });
+            }
+
+            "action" => {
+                let Some(app_name) = flag_val(&args, "--app") else {
+                    eprintln!("ERROR: --app 必填");
+                    process::exit(ExitCode::Error as i32);
+                };
+                let list_only = has_flag(&args, "--list-actions");
+                let act_name = flag_val(&args, "--action");
+                if !list_only && act_name.is_none() {
+                    eprintln!("ERROR: 需要 --action <AXAction> 或 --list-actions");
+                    process::exit(ExitCode::Error as i32);
+                }
+                let Some(app) = find_app(app_name) else {
+                    eprintln!("ERROR: 找不到運行中的目標 App '{}'", app_name);
+                    process::exit(ExitCode::Error as i32);
+                };
+                enforce_capability_and_bundle_ex(cmd, Some(&app), &policy, !list_only);
+                let ax_app = AXUIElementCreateApplication(app.pid);
+                enable_web_accessibility(ax_app);
+                let scope = flag_val(&args, "--scope").unwrap_or("window");
+                let target_win = resolve_target_window(app_name, &args);
+                let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                let wid = top_win.as_ref().map(|w| w.window_id).unwrap_or(0);
+
+                let target_el: Option<(AXUIElementRef, AXItem)> = if let Some(idx_s) = flag_val(&args, "--element-index") {
+                    let Ok(eidx) = idx_s.parse::<usize>() else {
+                        eprintln!("ERROR: 無效的 --element-index '{}'", idx_s);
+                        process::exit(ExitCode::Error as i32);
+                    };
+                    match resolve_element_by_index(ax_app, scope, target_win.as_ref(), app.pid, wid, eidx) {
+                        Ok(pair) => Some(pair),
+                        Err(reason) => {
+                            if as_json {
+                                println!("{{\"ok\":false,\"reason\":{},\"elementIndex\":{}}}", json_escape(reason), eidx);
+                            } else {
+                                eprintln!("ERROR: --element-index {} 無效 ({})", eidx, reason);
+                            }
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            process::exit(ExitCode::StaleElement as i32);
+                        }
+                    }
+                } else if let Some(t) = flag_val(&args, "--title") {
+                    let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXLink,AXMenuItem,AXDisclosureTriangle,AXSlider,AXTextField");
+                    let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
+                    let contains_match = has_flag(&args, "--contains");
+                    let mut found = Vec::new();
+                    let mut seq = 0usize;
+                    for (ri, r) in collect_roots_for_window(ax_app, scope, target_win.as_ref()).into_iter().enumerate() {
+                        walk_ax_with_root(r, &ri.to_string(), 0, 38, Some(&roles), None, 0.0, false, &mut seq, &mut found);
+                        CFRelease(r);
+                    }
+                    let m: Vec<&(AXUIElementRef, AXItem)> = found.iter().filter(|(_, it)| match_field(it, t, contains_match)).collect();
+                    let picked = select_match(&m, &args).map(|&&(el, ref it)| {
+                        CFRetain(el);
+                        (el, it.clone())
+                    });
+                    free_ax_matches(found);
+                    picked
+                } else {
+                    eprintln!("ERROR: 需要 --element-index <n> 或 --title <text>");
+                    process::exit(ExitCode::Error as i32);
+                };
+
+                let Some((el, item)) = target_el else {
+                    CFRelease(ax_app);
+                    CFRelease(app.obj);
+                    eprintln!("ERROR: 找不到目標元件");
+                    process::exit(ExitCode::NotFound as i32);
+                };
+
+                let available = ax_action_names(el);
+                if list_only {
+                    if as_json {
+                        let aj: Vec<String> = available.iter().map(|s| json_escape(s)).collect();
+                        println!("{{\"ok\":true,\"actions\":[{}],\"element\":{}}}", aj.join(","), item.to_json());
+                    } else {
+                        println!("ACTIONS({}): {:?}", item.index, available);
+                    }
+                    CFRelease(el);
+                    CFRelease(ax_app);
+                    CFRelease(app.obj);
+                    process::exit(ExitCode::Ok as i32);
+                }
+
+                let act = act_name.unwrap();
+                check_element_safety(cmd, app_name, &item.role, &item.title, &item.desc, &policy);
+                let err = ax_perform(el, act);
+                let ok = err == K_AX_ERROR_SUCCESS;
+                append_audit_log(&policy, cmd, Some(app_name), act, false, if ok { "allowed" } else { "failed" }, if ok { 0 } else { 1 });
+                if as_json {
+                    let aj: Vec<String> = available.iter().map(|s| json_escape(s)).collect();
+                    println!(
+                        "{{\"ok\":{},\"action\":{},\"axError\":{},\"focusRestored\":false,\"availableActions\":[{}],\"element\":{}}}",
+                        ok,
+                        json_escape(act),
+                        err,
+                        aj.join(","),
+                        item.to_json()
+                    );
+                } else {
+                    println!("ACTION {} ok={} err={}", act, ok, err);
+                }
+                CFRelease(el);
+                CFRelease(ax_app);
+                CFRelease(app.obj);
+                process::exit(if ok { ExitCode::Ok as i32 } else { ExitCode::Error as i32 });
+            }
+
             "paste" => {
                 let Some(app_name) = flag_val(&args, "--app") else {
                     eprintln!("ERROR: --app 必填");
@@ -2756,11 +3759,16 @@ fn main() {
                     if let Some(in_title) = flag_val(&args, "--title") {
                         let role_str = flag_val(&args, "--role").unwrap_or("AXTextArea,AXTextField,AXButton");
                         let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
-                        let top_win = visible_main_windows(app_name).into_iter().next();
-                        let min_y = default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, "window", top_win.as_ref().map(|w| w.y));
+                        let target_win = resolve_target_window(app_name, &args);
+                        let top_win = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                        let min_y = if target_win.is_some() && flag_val(&args, "--min-y").is_none() {
+                            0.0
+                        } else {
+                            default_min_y(flag_val(&args, "--min-y"), Some(&app), app_name, "window", top_win.as_ref().map(|w| w.y))
+                        };
                         let contains_match = has_flag(&args, "--contains");
                         let mut found = Vec::new();
-                        for r in collect_roots(ax_app, "window") {
+                        for r in collect_roots_for_window(ax_app, "window", target_win.as_ref()) {
                             walk_ax(r, 0, 38, Some(&roles), None, min_y, false, &mut found);
                             CFRelease(r);
                         }
@@ -3001,12 +4009,13 @@ fn main() {
                 let dx = flag_val(&args, "--dx").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let repeat = flag_val(&args, "--repeat").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 50);
 
+                let target_win = resolve_target_window(app_name, &args);
                 let (sx, sy) = if let (Some(nxs), Some(nys)) = (flag_val(&args, "--nx"), flag_val(&args, "--ny")) {
                     let (Ok(nx), Ok(ny)) = (nxs.parse::<f64>(), nys.parse::<f64>()) else {
                         eprintln!("ERROR: --nx/--ny 需為數字 (0..1000)");
                         process::exit(ExitCode::Error as i32);
                     };
-                    let Some(w) = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                    let Some(w) = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next()).or_else(|| {
                         list_visible_windows(Some(app_name), false).into_iter().find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
                     }) else {
                         eprintln!("ERROR: 找不到 '{}' 可見視窗以換算 --nx/--ny", app_name);
@@ -3022,7 +4031,7 @@ fn main() {
                 } else if flag_val(&args, "--x").is_some() || flag_val(&args, "--y").is_some() {
                     eprintln!("ERROR: --x 與 --y 必須同時提供");
                     process::exit(ExitCode::Error as i32);
-                } else if let Some(w) = visible_main_windows(app_name).into_iter().next().or_else(|| {
+                } else if let Some(w) = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next()).or_else(|| {
                     list_visible_windows(Some(app_name), false).into_iter().find(|w| w.layer == 0 && w.width >= 100.0 && w.height >= 100.0)
                 }) {
                     (w.x + w.width * 0.5, w.y + w.height * 0.5)
@@ -3071,12 +4080,16 @@ fn main() {
             "wait" => {
                 let appear_t = flag_val(&args, "--appear");
                 let disappear_t = flag_val(&args, "--disappear");
+                let enabled_t = flag_val(&args, "--enabled");
+                let win_title_t = flag_val(&args, "--window-title");
+                let ocr_appear_t = flag_val(&args, "--ocr-appear");
+                let ocr_disappear_t = flag_val(&args, "--ocr-disappear");
                 let Some(app_name) = flag_val(&args, "--app") else {
                     eprintln!("ERROR: --app 必填");
                     process::exit(ExitCode::Error as i32);
                 };
-                if appear_t.is_none() && disappear_t.is_none() {
-                    eprintln!("ERROR: 需要 --appear 或 --disappear");
+                if appear_t.is_none() && disappear_t.is_none() && enabled_t.is_none() && win_title_t.is_none() && ocr_appear_t.is_none() && ocr_disappear_t.is_none() {
+                    eprintln!("ERROR: 需要 --appear / --disappear / --enabled / --window-title / --ocr-appear / --ocr-disappear");
                     process::exit(ExitCode::Error as i32);
                 }
                 let Some(app) = find_app(app_name) else {
@@ -3094,6 +4107,8 @@ fn main() {
                 enable_web_accessibility(ax_app);
 
                 let scope = flag_val(&args, "--scope").unwrap_or("window");
+                let target_win = resolve_target_window(app_name, &args);
+                let region_rect = flag_val(&args, "--region").and_then(parse_rect_arg);
                 let role_str = flag_val(&args, "--role").unwrap_or("AXButton,AXStaticText,AXLink,AXTextField,AXTextArea");
                 let roles: HashSet<String> = role_str.split(',').map(|s| s.trim().to_string()).collect();
                 let timeout_sec = flag_val(&args, "--timeout").and_then(|s| s.parse::<f64>().ok()).unwrap_or(45.0);
@@ -3104,12 +4119,18 @@ fn main() {
                 let mut auto_pressed: Vec<String> = Vec::new();
                 let mut met = false;
                 let mut last_items: Vec<AXItem>;
+                let mut last_frame_hash: Option<u64> = None;
+                let mut cached_ocr_text = String::new();
+                let tmp_wait_shot = format!("{}/wait_ocr_rs_{}.png", default_verify_dir(), process::id());
+                let need_ocr_poll = ocr_appear_t.is_some() || ocr_disappear_t.is_some();
 
                 loop {
                     let mut found = Vec::new();
-                    for root in collect_roots(ax_app, scope) {
-                        walk_ax(root, 0, 38, Some(&roles), None, 0.0, false, &mut found);
-                        CFRelease(root);
+                    if appear_t.is_some() || disappear_t.is_some() || enabled_t.is_some() || !auto_press.is_empty() {
+                        for root in collect_roots_for_window(ax_app, scope, target_win.as_ref()) {
+                            walk_ax(root, 0, 38, Some(&roles), None, 0.0, false, &mut found);
+                            CFRelease(root);
+                        }
                     }
                     if !auto_press.is_empty() {
                         for &(el, ref it) in &found {
@@ -3127,13 +4148,44 @@ fn main() {
                     last_items = found.iter().map(|(_, it)| it.clone()).collect();
                     free_ax_matches(found);
 
+                    if need_ocr_poll {
+                        let w = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                        let _ = fs::create_dir_all(default_verify_dir());
+                        let (cap_ok, _, frame) = capture_region_image(w.as_ref(), region_rect, false, w.is_none(), &tmp_wait_shot);
+                        if cap_ok {
+                            let h = fnv1a_file_hash(&tmp_wait_shot);
+                            if h.is_some() && h != last_frame_hash {
+                                last_frame_hash = h;
+                                let (txt, _) = recognize_ocr_boxes(&tmp_wait_shot, frame);
+                                cached_ocr_text = txt;
+                            }
+                        }
+                    }
+
                     let appear_ok = appear_t
                         .map(|t| last_items.iter().any(|it| match_field(it, t, true)))
                         .unwrap_or(true);
                     let disappear_ok = disappear_t
                         .map(|t| !last_items.is_empty() && !last_items.iter().any(|it| match_field(it, t, true)))
                         .unwrap_or(true);
-                    if appear_ok && disappear_ok {
+                    let enabled_ok = enabled_t
+                        .map(|t| last_items.iter().any(|it| it.enabled && match_field(it, t, true)))
+                        .unwrap_or(true);
+                    let win_title_ok = win_title_t
+                        .map(|t| {
+                            let tl = t.to_lowercase();
+                            list_visible_windows(Some(app_name), false)
+                                .iter()
+                                .any(|w| w.title.to_lowercase().contains(&tl))
+                        })
+                        .unwrap_or(true);
+                    let ocr_appear_ok = ocr_appear_t
+                        .map(|t| cached_ocr_text.to_lowercase().contains(&t.to_lowercase()))
+                        .unwrap_or(true);
+                    let ocr_disappear_ok = ocr_disappear_t
+                        .map(|t| !cached_ocr_text.is_empty() && !cached_ocr_text.to_lowercase().contains(&t.to_lowercase()))
+                        .unwrap_or(true);
+                    if appear_ok && disappear_ok && enabled_ok && win_title_ok && ocr_appear_ok && ocr_disappear_ok {
                         met = true;
                         break;
                     }
@@ -3142,11 +4194,12 @@ fn main() {
                     }
                     thread::sleep(Duration::from_secs_f64(interval_sec));
                 }
+                let _ = fs::remove_file(&tmp_wait_shot);
 
                 let mut shot_path = String::new();
                 if let Some(cap_out) = flag_val(&args, "--capture-out") {
-                    let wins = visible_main_windows(app_name);
-                    let (ok, _) = capture_image(wins.first(), false, wins.is_empty(), cap_out);
+                    let w = target_win.clone().or_else(|| visible_main_windows(app_name).into_iter().next());
+                    let (ok, _, _) = capture_region_image(w.as_ref(), region_rect, false, w.is_none(), cap_out);
                     if ok {
                         shot_path = cap_out.to_string();
                     }
@@ -3196,7 +4249,8 @@ fn main() {
                     enforce_screen_no_denied_bundles(cmd, &policy);
                 }
 
-                let mut wins = visible_main_windows(app_name);
+                let target_win = resolve_target_window(app_name, &args);
+                let mut wins = if let Some(tw) = target_win { vec![tw] } else { visible_main_windows(app_name) };
                 if wins.is_empty() && !bounds_mode && !full_mode {
                     wins = list_visible_windows(Some(app_name), false)
                         .into_iter()
@@ -3216,6 +4270,7 @@ fn main() {
                         process::exit(ExitCode::PolicyBlocked as i32);
                     }
                 }
+                let region_rect = flag_val(&args, "--region").and_then(parse_rect_arg);
                 let out_path = if let Some(p) = flag_val(&args, "--out") {
                     p.to_string()
                 } else {
@@ -3229,15 +4284,24 @@ fn main() {
                     format!("{}/{}_{}_{}.png", default_dir, safe_name, ts_ms, process::id())
                 };
 
-                let (cap_ok, method) = capture_image(win, bounds_mode, full_mode, &out_path);
+                let (cap_ok, method, frame) = capture_region_image(win, region_rect, bounds_mode, full_mode, &out_path);
                 if !cap_ok {
                     eprintln!("ERROR: 截圖失敗 ({})", method);
                     process::exit(ExitCode::CaptureOrPerm as i32);
                 }
 
+                let ann_flag = args.iter().find_map(|a| {
+                    if a == "--annotated" {
+                        Some("hybrid".to_string())
+                    } else if let Some(rest) = a.strip_prefix("--annotated=") {
+                        Some(rest.to_lowercase())
+                    } else {
+                        None
+                    }
+                });
+                let max_marks = flag_val(&args, "--max-marks").and_then(|s| s.parse::<usize>().ok()).unwrap_or(60);
                 let want_boxes = has_flag(&args, "--boxes");
-                let want_ocr = has_flag(&args, "--ocr") || want_boxes;
-                let frame = target_frame_for_capture(win, bounds_mode, full_mode);
+                let want_ocr = has_flag(&args, "--ocr") || want_boxes || matches!(ann_flag.as_deref(), Some("hybrid") | Some("ocr"));
                 let (ocr_text, boxes) = if want_ocr {
                     recognize_ocr_boxes(&out_path, frame)
                 } else {
@@ -3245,8 +4309,123 @@ fn main() {
                 };
                 let wid = win.map(|w| w.window_id).unwrap_or(0);
 
+                let mut ann_path_out: Option<String> = None;
+                let mut som_marks: Vec<som::SomMark> = Vec::new();
+                if let Some(ref ann_mode) = ann_flag {
+                    if ann_mode != "ocr" {
+                        if let Some(app) = find_app(app_name) {
+                            let ax_app = AXUIElementCreateApplication(app.pid);
+                            enable_web_accessibility(ax_app);
+                            let mut ax_pairs: Vec<(AXUIElementRef, AXItem)> = Vec::new();
+                            let mut seq = 0usize;
+                            let roles: HashSet<String> = ["AXButton", "AXLink", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuItem", "AXTab"]
+                                .iter().map(|s| s.to_string()).collect();
+                            let roots = collect_roots_for_window(ax_app, "window", win);
+                            for r in &roots {
+                                walk_ax_with_root(*r, "0", 0, 24, Some(&roles), None, 0.0, true, &mut seq, &mut ax_pairs);
+                            }
+                            for r in roots {
+                                CFRelease(r);
+                            }
+                            CFRelease(ax_app);
+                            CFRelease(app.obj);
+                            let fx0 = frame.origin.x as i32;
+                            let fy0 = frame.origin.y as i32;
+                            let fx1 = (frame.origin.x + frame.size.width) as i32;
+                            let fy1 = (frame.origin.y + frame.size.height) as i32;
+                            for (_, it) in &ax_pairs {
+                                if som_marks.len() >= max_marks {
+                                    break;
+                                }
+                                if !it.enabled || it.width < 4 || it.height < 4 {
+                                    continue;
+                                }
+                                if it.x + it.width < fx0 || it.x > fx1 || it.y + it.height < fy0 || it.y > fy1 {
+                                    continue;
+                                }
+                                let txt = if !it.title.is_empty() { it.title.clone() } else { it.desc.clone() };
+                                let idx_num = som_marks.len() + 1;
+                                som_marks.push(som::SomMark {
+                                    label: format!("[{}]", idx_num),
+                                    source: "ax".to_string(),
+                                    element_index: Some(it.index),
+                                    text: txt,
+                                    x: it.x,
+                                    y: it.y,
+                                    width: it.width,
+                                    height: it.height,
+                                    mid_x: it.mid_x,
+                                    mid_y: it.mid_y,
+                                });
+                            }
+                            free_ax_matches(ax_pairs);
+                        }
+                    }
+                    if ann_mode != "ax" {
+                        for b in &boxes {
+                            if som_marks.len() >= max_marks {
+                                break;
+                            }
+                            if b.width < 4 || b.height < 4 {
+                                continue;
+                            }
+                            let dup = som_marks.iter().any(|m| {
+                                som::box_iou(m.x, m.y, m.width, m.height, b.x, b.y, b.width, b.height) > 0.35
+                            });
+                            if dup {
+                                continue;
+                            }
+                            let idx_num = som_marks.len() + 1;
+                            som_marks.push(som::SomMark {
+                                label: format!("[{}]", idx_num),
+                                source: "ocr".to_string(),
+                                element_index: None,
+                                text: b.text.clone(),
+                                x: b.x,
+                                y: b.y,
+                                width: b.width,
+                                height: b.height,
+                                mid_x: b.mid_x,
+                                mid_y: b.mid_y,
+                            });
+                        }
+                    }
+                    let dst = format!("{}.annotated.png", out_path.strip_suffix(".png").unwrap_or(&out_path));
+                    if som::annotate_png(&out_path, &dst, frame.origin.x, frame.origin.y, &som_marks) {
+                        ann_path_out = Some(dst);
+                    }
+                }
+
                 if as_json {
-                    if want_boxes {
+                    let marks_json: Vec<String> = som_marks.iter().map(|m| {
+                        let ei = match m.element_index {
+                            Some(i) => i.to_string(),
+                            None => "null".to_string(),
+                        };
+                        format!(
+                            "{{\"label\":{},\"source\":{},\"elementIndex\":{},\"text\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"midX\":{:.1},\"midY\":{:.1}}}",
+                            json_escape(&m.label),
+                            json_escape(&m.source),
+                            ei,
+                            json_escape(&m.text),
+                            m.x, m.y, m.width, m.height, m.mid_x, m.mid_y
+                        )
+                    }).collect();
+                    let ann_field = match &ann_path_out {
+                        Some(p) => json_escape(p),
+                        None => "null".to_string(),
+                    };
+                    if ann_flag.is_some() {
+                        println!(
+                            "{{\"ok\":true,\"windowId\":{},\"path\":{},\"annotatedPath\":{},\"method\":{},\"ocr\":{},\"marks\":[{}]}}",
+                            wid,
+                            json_escape(&out_path),
+                            ann_field,
+                            json_escape(method),
+                            json_escape(&ocr_text),
+                            marks_json.join(",")
+                        );
+                    } else if want_boxes {
                         let b_json: Vec<String> = boxes.iter().map(|b| b.to_json()).collect();
                         println!(
                             "{{\"ok\":true,\"windowId\":{},\"path\":{},\"method\":{},\"ocr\":{},\"boxes\":[{}]}}",
@@ -3267,6 +4446,9 @@ fn main() {
                     }
                 } else {
                     println!("CAPTURED: {} (windowId={}, method={}, focusRestored=false)", out_path, wid, method);
+                    if let Some(ref ap) = ann_path_out {
+                        println!("ANNOTATED: {} (marks={})", ap, som_marks.len());
+                    }
                     if !ocr_text.is_empty() {
                         println!("--- MACOS_OCR ---");
                         println!("{}", ocr_text.trim());
@@ -3280,11 +4462,164 @@ fn main() {
                 }
             }
 
+            "launch-app" => {
+                let Some(app_name) = flag_val(&args, "--app") else {
+                    eprintln!("ERROR: 需要 --app <AppName|BundleId>");
+                    process::exit(ExitCode::Error as i32);
+                };
+                if let Some(existing) = find_app(app_name) {
+                    enforce_capability_and_bundle(cmd, Some(&existing), &policy);
+                    if as_json {
+                        println!(
+                            "{{\"ok\":true,\"alreadyRunning\":true,\"pid\":{},\"bundleId\":{},\"localizedName\":{},\"focusRestored\":false}}",
+                            existing.pid,
+                            json_escape(&existing.bundle_id),
+                            json_escape(&existing.localized_name)
+                        );
+                    } else {
+                        println!("ALREADY_RUNNING: {} (pid={}, bundleId={})", existing.localized_name, existing.pid, existing.bundle_id);
+                    }
+                    CFRelease(existing.obj);
+                    process::exit(ExitCode::Ok as i32);
+                }
+                let prev_front = frontmost_app();
+                let is_bundle = app_name.contains('.');
+                let flag = if is_bundle { "-b" } else { "-a" };
+                let out = Command::new("/usr/bin/open")
+                    .args(["-g", "-j", flag, app_name])
+                    .output();
+                let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+                let err_str = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_else(|e| e.to_string());
+                if !ok {
+                    if as_json {
+                        println!("{{\"ok\":false,\"reason\":\"launch_failed\",\"error\":{}}}", json_escape(&err_str));
+                    } else {
+                        eprintln!("ERROR: 啟動 '{}' 失敗: {}", app_name, err_str);
+                    }
+                    process::exit(ExitCode::Error as i32);
+                }
+                thread::sleep(Duration::from_millis(350));
+                if let Some((ppid, pobj, _)) = prev_front {
+                    let cur = frontmost_app();
+                    let stolen = cur.as_ref().map(|(cpid, _, _)| *cpid != ppid).unwrap_or(false);
+                    if let Some((_, cobj, _)) = cur {
+                        CFRelease(cobj);
+                    }
+                    if stolen {
+                        let f_act: unsafe extern "C" fn(Id, Sel, usize) -> u8 = mem::transmute(objc_msgSend as *const c_void);
+                        let _ = f_act(pobj, sel("activateWithOptions:"), 2);
+                    }
+                    CFRelease(pobj);
+                }
+                let launched = find_app(app_name);
+                let (pid, bid, lname) = if let Some(ref a) = launched {
+                    (a.pid, a.bundle_id.clone(), a.localized_name.clone())
+                } else {
+                    (0, String::new(), app_name.to_string())
+                };
+                if let Some(a) = launched {
+                    CFRelease(a.obj);
+                }
+                append_audit_log(&policy, cmd, Some(&lname), "launch_app", true, "allowed", ExitCode::Ok as i32);
+                if as_json {
+                    println!(
+                        "{{\"ok\":true,\"alreadyRunning\":false,\"pid\":{},\"bundleId\":{},\"localizedName\":{},\"background\":true}}",
+                        pid,
+                        json_escape(&bid),
+                        json_escape(&lname)
+                    );
+                } else {
+                    println!("LAUNCHED_BACKGROUND: {} (pid={}, bundleId={})", lname, pid, bid);
+                }
+            }
+
             _ => {
                 eprintln!("ERROR: 未知子命令 '{}'", cmd);
                 print_usage();
                 process::exit(ExitCode::Error as i32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_banned_focus_flag_and_equals_form_policy_blocked() {
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--focus=always"])), Some("--focus always"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--focus", "ALWAYS"])), Some("--focus always"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--focus", "never", "--focus=always"])), Some("--focus always"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--mode=CGEvent"])), Some("--mode cgevent"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--force-focus"])), Some("--force-focus"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--no-restore-focus"])), Some("--no-restore-focus"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--activate"])), Some("--activate"));
+        assert_eq!(detect_banned_focus_flag(&svec(&["click", "--focus=fallback"])), None);
+        assert_eq!(resolve_focus_mode(&svec(&["click", "--focus=fallback"])), FocusMode::Fallback);
+    }
+
+    #[test]
+    fn test_parse_policy_config_repeated_and_equals_bundles() {
+        let args = svec(&[
+            "click",
+            "--deny-bundle", "com.apple.Safari",
+            "--deny-bundle=com.google.Chrome",
+            "--allow-bundle=com.apple.TextEdit",
+            "--allow-bundle", "org.alacritty",
+            "--deny-actions=paste",
+            "--deny-actions", "key,scroll",
+        ]);
+        let cfg = parse_policy_config(&args);
+        assert!(cfg.deny_bundles.contains("com.apple.safari"));
+        assert!(cfg.deny_bundles.contains("com.google.chrome"));
+        assert!(cfg.allow_bundles.contains("com.apple.textedit"));
+        assert!(cfg.allow_bundles.contains("org.alacritty"));
+        assert!(cfg.deny_actions.contains("paste"));
+        assert!(cfg.deny_actions.contains("key"));
+        assert!(cfg.deny_actions.contains("scroll"));
+    }
+
+    #[test]
+    fn test_parse_rect_arg_valid_and_malformed_bounds() {
+        let r = parse_rect_arg("10, 20.5, 100, 50").expect("valid rect");
+        assert_eq!(r.origin.x, 10.0);
+        assert_eq!(r.size.width, 100.0);
+        assert!(parse_rect_arg("0,0,0,10").is_none());
+        assert!(parse_rect_arg("0,0,-5,10").is_none());
+        assert!(parse_rect_arg("NaN,0,10,10").is_none());
+        assert!(parse_rect_arg("0,0,NaN,10").is_none());
+        assert!(parse_rect_arg("0,0,inf,10").is_none());
+        assert!(parse_rect_arg("1,2,bad,3,4").is_none());
+    }
+
+    #[test]
+    fn test_bundle_pattern_matches_boundaries() {
+        assert!(bundle_pattern_matches("com.apple.Safari", "com.apple.safari"));
+        assert!(bundle_pattern_matches("com.1password.browser", "com.1password."));
+        assert!(bundle_pattern_matches("com.apple.Safari.WebContent", "com.apple.Safari"));
+        assert!(!bundle_pattern_matches("com.apple.Safari2", "com.apple.Safari"));
+        assert!(!bundle_pattern_matches("com.apple.Safari", "."));
+        assert!(!bundle_pattern_matches("com.apple.Safari", "..."));
+        assert!(bundle_pattern_matches(" com.apple.Notes ", "com.apple.notes"));
+    }
+
+    #[test]
+    fn test_parse_tree_snapshot_str_ttl_and_header() {
+        let valid = "#ts=1000\n0\t0/1\tAXButton\tid1\t1a\t10\t20\t30\t40\n";
+        let entries = parse_tree_snapshot_str(valid, 1005, 30).expect("valid snapshot");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].title_hash, 0x1a);
+        assert_eq!(parse_tree_snapshot_str(valid, 1040, 30).err(), Some("snapshot_expired"));
+        assert_eq!(parse_tree_snapshot_str(valid, 950, 30).err(), Some("snapshot_expired"));
+        assert_eq!(parse_tree_snapshot_str("no_header\n0\t0/1\tAXButton\tid1\t1a\t10\t20\t30\t40\n", 1005, 30).err(), Some("snapshot_invalid_header"));
     }
 }
